@@ -386,6 +386,7 @@ pub fn run(config: Option<PathBuf>) -> Result<(), String> {
         if !core.borrow().running {
             break;
         }
+        core.borrow_mut().comp_update();
         if arranged {
             // Drop EnterNotify events caused by our own window moves.
             let c = core.borrow();
@@ -418,6 +419,7 @@ pub fn run(config: Option<PathBuf>) -> Result<(), String> {
 
     let restart = core.borrow().restart;
     if restart {
+        core.borrow_mut().comp_stop();
         core.borrow().persist_world();
         let view: Vec<String> = core.borrow().monitors.iter().map(|m| m.ws.to_string()).collect();
         drop(ipc);

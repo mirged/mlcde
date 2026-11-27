@@ -85,6 +85,22 @@ pub struct ZoomConfig {
     pub refresh_ms: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backend {
+    /// No compositor: the X server paints the screen (the default).
+    None,
+    /// OpenGL through GLX (`src/compositor.rs`).
+    Gl,
+}
+
+#[derive(Clone, Debug)]
+pub struct CompositorConfig {
+    pub backend: Backend,
+    pub vsync: bool,
+    /// Stop compositing while a fullscreen window covers the whole screen.
+    pub unredirect_fullscreen: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct ScreenshotConfig {
     /// Where screenshots are saved (default: $XDG_PICTURES_DIR/Screenshots).
@@ -101,6 +117,7 @@ pub struct Config {
     pub tectonic: TectonicConfig,
     pub zoom: ZoomConfig,
     pub screenshot: ScreenshotConfig,
+    pub compositor: CompositorConfig,
     pub telemetry: bool,
     pub telemetry_file: Option<String>,
     pub modkey: u16,
@@ -138,6 +155,7 @@ impl Default for Config {
             },
             zoom: ZoomConfig { thumbnails: true, min_scale: 0.05, step: 1.25, animation_ms: 150, refresh_ms: 1000 },
             screenshot: ScreenshotConfig { dir: None, save: true, clipboard: true },
+            compositor: CompositorConfig { backend: Backend::None, vsync: true, unredirect_fullscreen: true },
             telemetry: false,
             telemetry_file: None,
             modkey: keys::MOD4,
@@ -244,6 +262,7 @@ impl Config {
                 "tectonic" => self.apply_tectonic(&table(v).map_err(err)?)?,
                 "zoom" => self.apply_zoom(&table(v).map_err(err)?)?,
                 "screenshot" => self.apply_screenshot(&table(v).map_err(err)?)?,
+                "compositor" => self.apply_compositor(&table(v).map_err(err)?)?,
                 "telemetry" => self.telemetry = boolean(v).map_err(err)?,
                 "telemetry_file" => self.telemetry_file = Some(string(v).map_err(err)?),
                 "modkey" => {
@@ -350,6 +369,28 @@ impl Config {
         Ok(())
     }
 
+    fn apply_compositor(&mut self, t: &Table) -> mlua::Result<()> {
+        let c = &mut self.compositor;
+        for pair in t.pairs::<String, Value>() {
+            let (k, v) = pair?;
+            let err = |e: mlua::Error| mlua::Error::runtime(format!("compositor.{k}: {e}"));
+            match k.as_str() {
+                "backend" => {
+                    c.backend = match v {
+                        Value::String(s) if s.to_str()?.as_ref() as &str == "gl" => Backend::Gl,
+                        Value::String(s) if s.to_str()?.as_ref() as &str == "none" => Backend::None,
+                        Value::Boolean(false) | Value::Nil => Backend::None,
+                        _ => return Err(err(mlua::Error::runtime("expected \"gl\" or \"none\""))),
+                    }
+                }
+                "vsync" => c.vsync = boolean(v).map_err(err)?,
+                "unredirect_fullscreen" => c.unredirect_fullscreen = boolean(v).map_err(err)?,
+                _ => return Err(mlua::Error::runtime(format!("unknown compositor option '{k}'"))),
+            }
+        }
+        Ok(())
+    }
+
     fn apply_screenshot(&mut self, t: &Table) -> mlua::Result<()> {
         let s = &mut self.screenshot;
         for pair in t.pairs::<String, Value>() {
@@ -418,6 +459,11 @@ impl Config {
         s.set("save", self.screenshot.save)?;
         s.set("clipboard", self.screenshot.clipboard)?;
         t.set("screenshot", s)?;
+        let c = lua.create_table()?;
+        c.set("backend", if self.compositor.backend == Backend::Gl { "gl" } else { "none" })?;
+        c.set("vsync", self.compositor.vsync)?;
+        c.set("unredirect_fullscreen", self.compositor.unredirect_fullscreen)?;
+        t.set("compositor", c)?;
         t.set("telemetry", self.telemetry)?;
         t.set("border_width", self.border_width)?;
         t.set("gap_inner", self.gap_inner)?;

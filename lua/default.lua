@@ -102,6 +102,8 @@ key("Mod+equal",         function() de.zoom.step(1) end, "zoom in")
 -- Screenshots: saved to ~/Pictures/Screenshots and copied to the clipboard
 -- (see the `screenshot` config section). In region mode drag an area or click
 -- a window; Enter takes the highlighted window or the monitor, Esc cancels.
+-- Built-in GPU compositor (experimental, off by default):
+-- de.config { compositor = { backend = "gl" } }
 local function shot(o) return function() de.screenshot(o) end end
 key("Print",             shot("region"), "screenshot: region or window")
 key("Shift+Print",       shot("screen"), "screenshot: whole screen")

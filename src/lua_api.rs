@@ -868,6 +868,24 @@ pub fn install(lua: &Lua, core: &Shared, is_restart: bool) -> mlua::Result<()> {
         })?,
     )?;
 
+    // --- compositor (opt-in: de.config{ compositor = { backend = "gl" } })
+    let comp = lua.create_table()?;
+    comp.set("active", func(lua, core, |_, c, ()| Ok(c.comp.active.is_some()))?)?;
+    comp.set(
+        "info",
+        func(lua, core, |lua, c, ()| {
+            let (active, renderer, frames, error) = c.comp_info();
+            let t = lua.create_table()?;
+            t.set("active", active)?;
+            t.set("suspended", c.comp.suspended)?;
+            t.set("renderer", renderer)?;
+            t.set("frames", frames)?;
+            t.set("error", error)?;
+            Ok(t)
+        })?,
+    )?;
+    de.set("compositor", comp)?;
+
     // --- screenshots
     // de.screenshot()              -- pick a region or window
     // de.screenshot("screen")      -- "screen" | "monitor" | "window" | "region"

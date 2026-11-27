@@ -199,6 +199,25 @@ de.zoom.toggle()  de.zoom.fit()  de.zoom.set(0.3, {animate=true})  de.zoom.get()
 de.on("zoom", function(scale) ... end)     -- 1.0 when the view closes
 ```
 
+## Compositor (experimental)
+
+mlcde has a built-in OpenGL compositor. It is off by default; turn it on with
+
+```lua
+de.config { compositor = { backend = "gl", vsync = true, unredirect_fullscreen = true } }
+```
+
+It redirects all windows, draws them through GLX with
+`GLX_EXT_texture_from_pixmap` (no copies), repaints only when XDamage reports
+a change, and VSyncs its frames. A window covering the whole screen in
+fullscreen (a game, a video) suspends compositing until it leaves. If anything
+is missing (no GLX, no texture_from_pixmap, another compositor such as picom
+running) mlcde says so in the bar and carries on without one.
+`de.compositor.info()` returns `{ active, suspended, renderer, frames, error }`.
+
+Visual effects (rounded corners, blur, shadows, fades) are planned for a
+separate `--features kast` build (issue #27).
+
 ## Screenshots
 
 Print freezes the screen and dims it: drag a rectangle, or click a window to

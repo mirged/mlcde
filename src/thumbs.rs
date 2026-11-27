@@ -30,6 +30,8 @@ pub struct Thumbs {
     root_format: Pictformat,
     root_depth: u8,
     root_bpp32: bool,
+    /// The compositor keeps every window redirected: don't touch redirection.
+    pub external_redirect: bool,
 }
 
 /// 16.16 fixed point, as XRender transforms want it.
@@ -74,7 +76,7 @@ impl Thumbs {
     }
 
     pub fn redirect(&self, conn: &RustConnection, root: Window, on: bool) {
-        if !self.available {
+        if !self.available || self.external_redirect {
             return;
         }
         let _ = if on {

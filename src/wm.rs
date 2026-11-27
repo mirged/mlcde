@@ -231,6 +231,7 @@ pub struct Dock {
 
 pub struct Core {
     pub conn: RustConnection,
+    pub screen_num: usize,
     pub root: Window,
     pub depth: u8,
     pub visual: Visualid,
@@ -278,6 +279,8 @@ pub struct Core {
     pub picker: Option<crate::shot::Picker>,
     /// Clipboard contents mlcde serves (screenshots).
     pub clip: crate::shot::Clip,
+    /// The built-in compositor (opt-in, see `compositor.rs`).
+    pub comp: crate::compositor::State,
     pub thumbs: crate::thumbs::Thumbs,
     /// Zoom scale when a touchpad pinch began.
     pub pinch: Option<f64>,
@@ -408,6 +411,7 @@ impl Core {
         let thumbs = crate::thumbs::Thumbs::probe(&conn, &screen);
         let mut core = Core {
             conn,
+            screen_num,
             root,
             depth: screen.root_depth,
             visual: screen.root_visual,
@@ -455,6 +459,7 @@ impl Core {
             zoom: None,
             dirty_zoom: false,
             picker: None,
+            comp: Default::default(),
             clip: Default::default(),
             thumbs,
             pinch: None,
@@ -1645,6 +1650,7 @@ impl Core {
     // Events
 
     pub fn handle_event(&mut self, ev: Event) {
+        self.comp_event(&ev);
         match ev {
             Event::MapRequest(e) => {
                 if let Ok(Ok(a)) = self.conn.get_window_attributes(e.window).map(|c| c.reply())
@@ -2097,6 +2103,7 @@ impl Core {
     }
 
     pub fn cleanup(&mut self) {
+        self.comp_stop();
         self.telemetry.end();
         self.close_zoom_now();
         // Bring every client back on-screen so nothing is lost if another WM starts.

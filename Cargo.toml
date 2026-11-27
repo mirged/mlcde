@@ -8,9 +8,11 @@ edition = "2024"
 [dependencies]
 ab_glyph = "0.2.32"
 libc = "0.2.191"
+glow = "0.16"
 png = "0.18"
+x11-dl = "2.21"
 mlua = { version = "0.12.3", features = ["lua54", "vendored"] }
-x11rb = { version = "0.14.0", features = ["randr", "composite", "render", "xinput", "screensaver", "allow-unsafe-code"] }
+x11rb = { version = "0.14.0", features = ["randr", "composite", "render", "xinput", "screensaver", "damage", "xfixes", "shape", "allow-unsafe-code"] }
 
 [profile.release]
 opt-level = 3

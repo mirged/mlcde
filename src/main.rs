@@ -1,5 +1,6 @@
 mod app;
 mod bar;
+mod compositor;
 mod config;
 mod draw;
 mod input;
