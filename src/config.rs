@@ -86,10 +86,21 @@ pub struct ZoomConfig {
 }
 
 #[derive(Clone, Debug)]
+pub struct ScreenshotConfig {
+    /// Where screenshots are saved (default: $XDG_PICTURES_DIR/Screenshots).
+    pub dir: Option<String>,
+    /// Save to a file by default.
+    pub save: bool,
+    /// Copy to the clipboard by default.
+    pub clipboard: bool,
+}
+
+#[derive(Clone, Debug)]
 pub struct Config {
     pub mode: Mode,
     pub tectonic: TectonicConfig,
     pub zoom: ZoomConfig,
+    pub screenshot: ScreenshotConfig,
     pub telemetry: bool,
     pub telemetry_file: Option<String>,
     pub modkey: u16,
@@ -126,6 +137,7 @@ impl Default for Config {
                 spawn_push: false,
             },
             zoom: ZoomConfig { thumbnails: true, min_scale: 0.05, step: 1.25, animation_ms: 150, refresh_ms: 1000 },
+            screenshot: ScreenshotConfig { dir: None, save: true, clipboard: true },
             telemetry: false,
             telemetry_file: None,
             modkey: keys::MOD4,
@@ -231,6 +243,7 @@ impl Config {
                 }
                 "tectonic" => self.apply_tectonic(&table(v).map_err(err)?)?,
                 "zoom" => self.apply_zoom(&table(v).map_err(err)?)?,
+                "screenshot" => self.apply_screenshot(&table(v).map_err(err)?)?,
                 "telemetry" => self.telemetry = boolean(v).map_err(err)?,
                 "telemetry_file" => self.telemetry_file = Some(string(v).map_err(err)?),
                 "modkey" => {
@@ -337,6 +350,29 @@ impl Config {
         Ok(())
     }
 
+    fn apply_screenshot(&mut self, t: &Table) -> mlua::Result<()> {
+        let s = &mut self.screenshot;
+        for pair in t.pairs::<String, Value>() {
+            let (k, v) = pair?;
+            let err = |e: mlua::Error| mlua::Error::runtime(format!("screenshot.{k}: {e}"));
+            match k.as_str() {
+                "dir" => {
+                    s.dir = match v {
+                        Value::Nil => None,
+                        Value::Boolean(false) => None,
+                        Value::String(d) if d.to_str()?.is_empty() => None,
+                        Value::String(d) => Some(d.to_str()?.to_string()),
+                        _ => return Err(err(mlua::Error::runtime("expected a path"))),
+                    }
+                }
+                "save" => s.save = boolean(v).map_err(err)?,
+                "clipboard" => s.clipboard = boolean(v).map_err(err)?,
+                _ => return Err(mlua::Error::runtime(format!("unknown screenshot option '{k}'"))),
+            }
+        }
+        Ok(())
+    }
+
     fn apply_zoom(&mut self, t: &Table) -> mlua::Result<()> {
         let z = &mut self.zoom;
         for pair in t.pairs::<String, Value>() {
@@ -377,6 +413,11 @@ impl Config {
         z.set("animation_ms", self.zoom.animation_ms)?;
         z.set("refresh_ms", self.zoom.refresh_ms)?;
         t.set("zoom", z)?;
+        let s = lua.create_table()?;
+        s.set("dir", self.screenshot.dir.clone())?;
+        s.set("save", self.screenshot.save)?;
+        s.set("clipboard", self.screenshot.clipboard)?;
+        t.set("screenshot", s)?;
         t.set("telemetry", self.telemetry)?;
         t.set("border_width", self.border_width)?;
         t.set("gap_inner", self.gap_inner)?;

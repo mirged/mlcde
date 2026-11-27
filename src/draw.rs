@@ -246,6 +246,11 @@ impl Canvas {
 
     /// Uploads the canvas to `win` in strips that fit the server's request size limit.
     pub fn put<C: Connection>(&self, conn: &C, win: Window, gc: Gcontext, depth: u8) {
+        self.put_at(conn, win, gc, depth, 0, 0);
+    }
+
+    /// Like [`Canvas::put`], with the canvas's top-left corner at (`x`, `y`).
+    pub fn put_at<C: Connection>(&self, conn: &C, win: Window, gc: Gcontext, depth: u8, x: i32, y: i32) {
         let max_bytes = conn.maximum_request_bytes().saturating_sub(64).max(4096);
         let rows_per = (max_bytes / (self.w * 4)).max(1);
         let mut bytes = Vec::with_capacity(self.w * rows_per * 4);
@@ -261,8 +266,8 @@ impl Canvas {
                 gc,
                 self.w as u16,
                 (y1 - y0) as u16,
-                0,
-                y0 as i16,
+                x as i16,
+                (y + y0 as i32) as i16,
                 0,
                 depth,
                 &bytes,

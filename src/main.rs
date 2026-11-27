@@ -10,6 +10,7 @@ mod lua_api;
 mod menu;
 mod outputs;
 mod settings;
+mod shot;
 mod telemetry;
 mod thumbs;
 mod wm;
@@ -27,6 +28,10 @@ USAGE:
     mlcde msg <lua code>       evaluate Lua in the running instance ('-' reads stdin)
     mlcde default-config       print the built-in default config
     mlcde config-path          print where the config is looked up
+    mlcde screenshot [MODE] [-o FILE] [--no-save] [--no-clipboard]
+                               take a screenshot in the running instance; MODE is
+                               region (default: drag an area or click a window),
+                               window, monitor or screen
     mlcde settings [PANEL]     open the settings window (sound, mouse, monitors,
                                keyboard, appearance, power)
     mlcde telemetry-report [FILE]
@@ -84,6 +89,14 @@ fn main() {
                 }
                 return;
             }
+            "screenshot" => {
+                let code = screenshot_call(args.collect()).unwrap_or_else(|e| die(&e));
+                match ipc::send(&code) {
+                    Ok(true) => return,
+                    Ok(false) => std::process::exit(1),
+                    Err(e) => die(&e),
+                }
+            }
             "settings" => {
                 if let Err(e) = settings::run(args.next()) {
                     die(&e);
@@ -100,6 +113,34 @@ fn main() {
     if let Err(e) = app::run(config) {
         die(&e);
     }
+}
+
+/// Builds the `de.screenshot{...}` call for `mlcde screenshot ARGS`.
+fn screenshot_call(args: Vec<String>) -> Result<String, String> {
+    let quote = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n"));
+    let mut fields = vec![];
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-o" | "--output" | "--file" => {
+                let f = it.next().ok_or("screenshot: -o needs a file")?;
+                // The WM's working directory isn't ours: make the path absolute.
+                let p = PathBuf::from(&f);
+                let p = if p.is_absolute() || f.starts_with('~') {
+                    p
+                } else {
+                    std::env::current_dir().map_err(|e| e.to_string())?.join(p)
+                };
+                fields.push(format!("file = {}", quote(&p.to_string_lossy())));
+            }
+            "--no-save" => fields.push("save = false".into()),
+            "--no-clipboard" => fields.push("clipboard = false".into()),
+            "--clipboard" => fields.push("clipboard = true".into()),
+            m if !m.starts_with('-') => fields.push(format!("mode = {}", quote(m))),
+            other => return Err(format!("screenshot: unknown option '{other}'")),
+        }
+    }
+    Ok(format!("return de.screenshot{{ {} }}", fields.join(", ")))
 }
 
 fn die(msg: &str) -> ! {

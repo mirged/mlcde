@@ -97,6 +97,7 @@ config is loaded instead, so you never lose your key bindings. Reload with
 | drag or scroll empty desktop | pan (Shift+scroll: sideways); Mod+Shift+drag pans from anywhere |
 | Mod+drag left/right | move/resize; on release the window becomes the anchor and the rest settles |
 | Mod+Shift+s / Mod+Shift+v | settings / quick settings (volume, sound output) |
+| Print / Shift+Print / Alt+Print | screenshot: region or window / whole screen / focused window (Control+Print: region to clipboard only) |
 | Mod+Shift+e | session menu, including "switch mode" |
 
 ### Default keys, classic mode
@@ -196,6 +197,27 @@ there, click a tile to switch to it.
 de.config { zoom = { thumbnails = true, min_scale = 0.05, step = 1.25, animation_ms = 150, refresh_ms = 1000 } }
 de.zoom.toggle()  de.zoom.fit()  de.zoom.set(0.3, {animate=true})  de.zoom.get()  de.zoom.step(-1)
 de.on("zoom", function(scale) ... end)     -- 1.0 when the view closes
+```
+
+## Screenshots
+
+Print freezes the screen and dims it: drag a rectangle, or click a window to
+take just that window. Enter takes the highlighted window (or the whole monitor),
+Esc or right click cancels. The image is saved as a PNG to
+`$XDG_PICTURES_DIR/Screenshots` and copied to the clipboard as `image/png`
+(mlcde itself owns the clipboard, so no helper has to keep running).
+
+```sh
+mlcde screenshot                    # pick a region or window
+mlcde screenshot screen -o ~/a.png  # also: window, monitor; --no-save, --no-clipboard
+```
+
+```lua
+de.config { screenshot = { dir = "~/Pictures/Screenshots", save = true, clipboard = true } }
+de.screenshot()                     -- region; or "screen" | "monitor" | "window"
+de.screenshot{ mode = "window", file = "/tmp/w.png", clipboard = false }  -- returns the path
+de.after(3, function() de.screenshot("screen") end)                       -- with a delay
+de.on("screenshot", function(path, w, h) de.spawn(("notify-send Screenshot %q"):format(path)) end)
 ```
 
 ## Settings

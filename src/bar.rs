@@ -163,6 +163,13 @@ impl Core {
                 }
             }
         }
+        if let (None, Some((msg, _))) = (&self.error, &self.notice) {
+            groups[1] = vec![vec![Item {
+                segs: vec![seg(msg.clone(), Some(colors.accent_fg), Some(colors.accent_bg))],
+                hit: None,
+                expand: true,
+            }]];
+        }
         if let Some((msg, _)) = &self.error {
             let msg = format!("⚠ {}", msg.lines().next().unwrap_or(""));
             groups[1] = vec![vec![Item {

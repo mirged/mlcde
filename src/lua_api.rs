@@ -868,6 +868,49 @@ pub fn install(lua: &Lua, core: &Shared, is_restart: bool) -> mlua::Result<()> {
         })?,
     )?;
 
+    // --- screenshots
+    // de.screenshot()              -- pick a region or window
+    // de.screenshot("screen")      -- "screen" | "monitor" | "window" | "region"
+    // de.screenshot{ mode = "window", file = "/tmp/x.png", save = true, clipboard = false }
+    de.set(
+        "screenshot",
+        func(lua, core, |_, c, arg: Value| {
+            let cfg = &c.cfg.screenshot;
+            let mut opts = crate::shot::Opts {
+                mode: crate::shot::Mode::Region,
+                file: None,
+                save: cfg.save,
+                clipboard: cfg.clipboard,
+            };
+            let mode =
+                |s: &str| crate::shot::Mode::parse(s).ok_or_else(|| rt(format!("screenshot: unknown mode '{s}'")));
+            match arg {
+                Value::Nil => {}
+                Value::String(s) => opts.mode = mode(&s.to_str()?)?,
+                Value::Table(t) => {
+                    if let Some(m) = t.get::<Option<String>>("mode")? {
+                        opts.mode = mode(&m)?;
+                    }
+                    if let Some(f) = t.get::<Option<String>>("file")? {
+                        opts.file = Some(crate::shot::expand(&f));
+                        opts.save = true;
+                    }
+                    if let Some(b) = t.get::<Option<bool>>("save")? {
+                        opts.save = b;
+                    }
+                    if let Some(b) = t.get::<Option<bool>>("clipboard")? {
+                        opts.clipboard = b;
+                    }
+                }
+                _ => return Err(rt("screenshot: expected nil, a mode string or an options table")),
+            }
+            if !opts.save && !opts.clipboard {
+                return Err(rt("screenshot: nothing to do (save and clipboard are both off)"));
+            }
+            c.screenshot(opts).map_err(|e| rt(format!("screenshot: {e}")))
+        })?,
+    )?;
+
     // --- process / session
     de.set("spawn", lua.create_function(|_, cmd: String| spawn(&cmd).map_err(|e| rt(format!("spawn '{cmd}': {e}"))))?)?;
     de.set(

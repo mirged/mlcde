@@ -23,6 +23,9 @@ use crate::layout::{Builtin, Rect};
 use crate::world::World;
 use crate::world::anim::Tween;
 
+/// How long a bar notice stays up.
+const NOTICE_TIME: Duration = Duration::from_secs(4);
+
 x11rb::atom_manager! {
     pub Atoms: AtomsCookie {
         WM_PROTOCOLS,
@@ -59,6 +62,11 @@ x11rb::atom_manager! {
         _NET_WM_STRUT_PARTIAL,
         _MLCDE_STATE,
         _MLCDE_WORLD,
+        CLIPBOARD,
+        TARGETS,
+        TIMESTAMP,
+        INCR,
+        IMAGE_PNG: b"image/png",
     }
 }
 
@@ -253,6 +261,8 @@ pub struct Core {
     pub next_timer: u64,
     pub status_text: String,
     pub error: Option<(String, Instant)>,
+    /// A short informational message for the bar (e.g. "screenshot saved").
+    pub notice: Option<(String, Instant)>,
 
     pub signals: VecDeque<Signal>,
     pub dirty_layout: bool,
@@ -264,6 +274,10 @@ pub struct Core {
     pub menu: Option<crate::menu::Menu>,
     pub zoom: Option<crate::zoom::ZoomView>,
     pub dirty_zoom: bool,
+    /// The screenshot region picker, while open.
+    pub picker: Option<crate::shot::Picker>,
+    /// Clipboard contents mlcde serves (screenshots).
+    pub clip: crate::shot::Clip,
     pub thumbs: crate::thumbs::Thumbs,
     /// Zoom scale when a touchpad pinch began.
     pub pinch: Option<f64>,
@@ -429,6 +443,7 @@ impl Core {
             next_timer: 1,
             status_text: String::new(),
             error: None,
+            notice: None,
             signals: VecDeque::new(),
             dirty_layout: true,
             dirty_bar: true,
@@ -439,6 +454,8 @@ impl Core {
             menu: None,
             zoom: None,
             dirty_zoom: false,
+            picker: None,
+            clip: Default::default(),
             thumbs,
             pinch: None,
             xi,
@@ -673,6 +690,12 @@ impl Core {
         let msg = msg.into();
         eprintln!("mlcde: {msg}");
         self.error = Some((msg, Instant::now()));
+        self.dirty_bar = true;
+    }
+
+    /// Shows an informational message in the bar for a few seconds.
+    pub fn notice(&mut self, msg: impl Into<String>) {
+        self.notice = Some((msg.into(), Instant::now()));
         self.dirty_bar = true;
     }
 
@@ -1530,7 +1553,13 @@ impl Core {
             floats.push(f);
         }
         let bars: Vec<Window> = self.monitors.iter().map(|m| m.bar).filter(|&b| b != NONE).collect();
-        let menu = self.zoom.as_ref().map(|z| z.win).into_iter().chain(self.menu.as_ref().map(|m| m.win));
+        let menu = self
+            .zoom
+            .as_ref()
+            .map(|z| z.win)
+            .into_iter()
+            .chain(self.menu.as_ref().map(|m| m.win))
+            .chain(self.picker.as_ref().map(|p| p.win));
         for w in stack.into_iter().chain(bars).chain(floats).chain(fulls).chain(menu) {
             let _ = self.conn.configure_window(w, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
         }
@@ -1567,14 +1596,14 @@ impl Core {
         if self.animating() {
             return Some(Duration::from_millis(8));
         }
-        let zoom = self.zoom_deadline();
-        let mut t = match (self.timers.iter().map(|t| t.next).min(), zoom) {
-            (Some(a), Some(b)) => a.min(b),
-            (a, b) => a.or(b)?,
-        };
-        if let Some((_, at)) = &self.error {
-            t = t.min(*at + Duration::from_secs(8));
-        }
+        let t = self
+            .timers
+            .iter()
+            .map(|t| t.next)
+            .chain(self.zoom_deadline())
+            .chain(self.error.as_ref().map(|(_, at)| *at + Duration::from_secs(8)))
+            .chain(self.notice.as_ref().map(|(_, at)| *at + NOTICE_TIME))
+            .min()?;
         Some(t.saturating_duration_since(Instant::now()))
     }
 
@@ -1602,6 +1631,13 @@ impl Core {
         if self.error.as_ref().is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(8)) {
             self.error = None;
             self.dirty_bar = true;
+        }
+        if self.notice.as_ref().is_some_and(|(_, at)| at.elapsed() >= NOTICE_TIME) {
+            self.notice = None;
+            self.dirty_bar = true;
+        }
+        if !self.clip.is_idle() {
+            self.clip_expire();
         }
     }
 
@@ -1645,7 +1681,9 @@ impl Core {
                 }
             }
             Event::MotionNotify(e) => {
-                if self.zoom.as_ref().is_some_and(|z| z.win == e.event) {
+                if self.picker.as_ref().is_some_and(|p| p.win == e.event) {
+                    self.picker_motion(e.root_x as i32, e.root_y as i32);
+                } else if self.zoom.as_ref().is_some_and(|z| z.win == e.event) {
                     self.zoom_motion(e.event_x as i32, e.event_y as i32);
                 } else if self.drag.is_some() {
                     self.on_drag_motion(e.root_x as i32, e.root_y as i32);
@@ -1659,6 +1697,10 @@ impl Core {
             }
             Event::ButtonPress(e) => self.on_button_press(e),
             Event::ButtonRelease(e) => {
+                if self.picker.as_ref().is_some_and(|p| p.win == e.event) {
+                    self.picker_release(e.root_x as i32, e.root_y as i32, e.detail);
+                    return;
+                }
                 if self.zoom.as_ref().is_some_and(|z| z.win == e.event) {
                     self.zoom_release(e.event_x as i32, e.event_y as i32, e.detail);
                     return;
@@ -1683,6 +1725,11 @@ impl Core {
                 }
             }
             Event::KeyPress(e) => {
+                if self.picker.is_some() {
+                    let sym = self.keymap.keysym(e.detail, 0);
+                    self.picker_key(sym);
+                    return;
+                }
                 if self.menu.is_some() {
                     self.menu_key(e.detail, e.state);
                     return;
@@ -1697,10 +1744,21 @@ impl Core {
                     self.signals.push_back(Signal::Call(k.func.clone(), vec![]));
                 }
             }
-            Event::PropertyNotify(e) => self.on_property(e),
+            Event::PropertyNotify(e) => {
+                if !self.clip_property(&e) {
+                    self.on_property(e);
+                }
+            }
+            Event::SelectionRequest(e) => self.on_selection_request(e),
+            Event::SelectionClear(e) => self.on_selection_clear(e),
             Event::ClientMessage(e) => self.on_client_message(e),
             Event::Expose(e) => {
-                if self.menu.as_ref().is_some_and(|m| m.win == e.window) {
+                if let Some(p) = self.picker.as_mut().filter(|p| p.win == e.window) {
+                    if e.count == 0 {
+                        p.forget_drawn();
+                        self.draw_picker();
+                    }
+                } else if self.menu.as_ref().is_some_and(|m| m.win == e.window) {
                     self.draw_menu();
                 } else if self.zoom.as_ref().is_some_and(|o| o.win == e.window) {
                     if e.count == 0 {
@@ -1833,6 +1891,10 @@ impl Core {
     }
 
     fn on_button_press(&mut self, e: ButtonPressEvent) {
+        if self.picker.as_ref().is_some_and(|p| p.win == e.event) {
+            self.picker_press(e.root_x as i32, e.root_y as i32, e.detail);
+            return;
+        }
         if self.menu.is_some() {
             return;
         }

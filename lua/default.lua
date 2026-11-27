@@ -99,6 +99,14 @@ key("Mod+Shift+v",       function() de.quick_settings() end, "quick settings (vo
 key("Mod+o",             function() de.zoom.toggle() end, "zoom out to see everything")
 key("Mod+minus",         function() de.zoom.step(-1) end, "zoom out")
 key("Mod+equal",         function() de.zoom.step(1) end, "zoom in")
+-- Screenshots: saved to ~/Pictures/Screenshots and copied to the clipboard
+-- (see the `screenshot` config section). In region mode drag an area or click
+-- a window; Enter takes the highlighted window or the monitor, Esc cancels.
+local function shot(o) return function() de.screenshot(o) end end
+key("Print",             shot("region"), "screenshot: region or window")
+key("Shift+Print",       shot("screen"), "screenshot: whole screen")
+key("Alt+Print",         shot("window"), "screenshot: focused window")
+key("Control+Print",     shot({ mode = "region", save = false }), "screenshot: region to clipboard only")
 
 if tectonic then
   -- The desk: pan the camera, move/resize windows (neighbours make room).
