@@ -269,6 +269,37 @@ fn poll_fds(fds: &mut [libc::pollfd], timeout: Option<Duration>) {
     }
 }
 
+/// On quit, ask every window that supports WM_DELETE_WINDOW to close and give the
+/// apps up to `limit` to exit. Without this, ending the session kills them along
+/// with the X server, and apps like Chrome lose unsaved cookies and session state.
+fn close_clients_gracefully(core: &Shared, limit: Duration) {
+    use std::os::fd::AsRawFd;
+    let wins: Vec<_> = core.borrow().clients.iter().filter(|(_, c)| c.can_delete).map(|(w, _)| *w).collect();
+    if wins.is_empty() {
+        return;
+    }
+    for w in &wins {
+        core.borrow_mut().close(*w);
+    }
+    let _ = core.borrow().conn.flush();
+    let xfd = core.borrow().conn.stream().as_raw_fd();
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        while let Ok(Some(ev)) = core.borrow().conn.poll_for_event() {
+            core.borrow_mut().handle_event(ev);
+        }
+        if !core.borrow().clients.values().any(|c| c.can_delete) {
+            break;
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let mut fds = [libc::pollfd { fd: xfd, events: libc::POLLIN, revents: 0 }];
+        poll_fds(&mut fds, Some((deadline - now).min(Duration::from_millis(100))));
+    }
+}
+
 pub fn run(config: Option<PathBuf>) -> Result<(), String> {
     use std::os::fd::AsRawFd;
 
@@ -406,6 +437,7 @@ pub fn run(config: Option<PathBuf>) -> Result<(), String> {
             .exec();
         return Err(format!("restart failed: {err}"));
     }
+    close_clients_gracefully(&core, Duration::from_secs(5));
     core.borrow_mut().cleanup();
     Ok(())
 }
