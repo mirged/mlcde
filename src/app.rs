@@ -285,8 +285,13 @@ fn close_clients_gracefully(core: &Shared, limit: Duration) {
     let xfd = core.borrow().conn.stream().as_raw_fd();
     let deadline = std::time::Instant::now() + limit;
     loop {
-        while let Ok(Some(ev)) = core.borrow().conn.poll_for_event() {
-            core.borrow_mut().handle_event(ev);
+        // (the borrow must end before handle_event borrows mutably)
+        loop {
+            let ev = core.borrow().conn.poll_for_event();
+            match ev {
+                Ok(Some(ev)) => core.borrow_mut().handle_event(ev),
+                _ => break,
+            }
         }
         if !core.borrow().clients.values().any(|c| c.can_delete) {
             break;
