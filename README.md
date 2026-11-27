@@ -215,6 +215,43 @@ is missing (no GLX, no texture_from_pixmap, another compositor such as picom
 running) mlcde says so in the bar and carries on without one.
 `de.compositor.info()` returns `{ active, suspended, renderer, frames, error }`.
 
+The compositor runs on its own thread with its own X connections, so a
+VSync'd frame (which can block for a whole refresh, notably on NVIDIA) never
+delays input or window management. If that thread dies, the X server
+un-redirects the windows by itself. It renders on whatever GPU the X server
+runs on.
+
+Cost: about 200 KB of binary. Memory depends on the GL driver, not on mlcde:
+expect 25–50 MB extra (proportional set size; Mesa and NVIDIA load their
+whole driver into the process), much of it library pages shared with every
+other GL program.
+
+**Hybrid (Intel + NVIDIA) laptops.** By default X runs on the Intel GPU. If
+your monitor hangs off the NVIDIA card (often the HDMI port), every frame is
+drawn on Intel and copied across. To render and scan out on NVIDIA instead,
+make it the primary GPU (`/etc/X11/xorg.conf.d/10-nvidia-primary.conf`, then
+log out and back in):
+
+```
+Section "OutputClass"
+    Identifier "nvidia-primary"
+    MatchDriver "nvidia-drm"
+    Driver "nvidia"
+    Option "PrimaryGPU" "yes"
+EndSection
+
+Section "OutputClass"
+    Identifier "intel"
+    MatchDriver "i915"
+    Driver "modesetting"
+EndSection
+```
+
+This renames the outputs (e.g. `HDMI-1-0` becomes `HDMI-0`), so a monitor
+layout saved by `mlcde settings` under the old names no longer applies: set it
+again (refresh rate included). Delete the file to go back to Intel-primary,
+which is better for battery life.
+
 Visual effects (rounded corners, blur, shadows, fades) are planned for a
 separate `--features kast` build (issue #27).
 
