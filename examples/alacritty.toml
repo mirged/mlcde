@@ -1,0 +1,48 @@
+# Alacritty theme matching mlcde's default colours (Catppuccin Mocha).
+# Install:  cp examples/alacritty.toml ~/.config/alacritty/alacritty.toml
+
+[window]
+padding = { x = 12, y = 10 }
+dynamic_padding = true
+decorations = "None"          # mlcde draws the border
+opacity = 1.0                 # < 1.0 needs a compositor (picom)
+dimensions = { columns = 100, lines = 30 }   # tectonic mode keeps this size
+
+[font]
+normal = { family = "JetBrains Mono", style = "Regular" }   # falls back if missing
+size = 11.0
+
+[cursor]
+style = { shape = "Beam", blinking = "On" }
+
+[colors.primary]
+background = "#1e1e2e"
+foreground = "#cdd6f4"
+
+[colors.cursor]
+text = "#1e1e2e"
+cursor = "#f5e0dc"
+
+[colors.selection]
+text = "#1e1e2e"
+background = "#f5e0dc"
+
+[colors.normal]
+black = "#45475a"
+red = "#f38ba8"
+green = "#a6e3a1"
+yellow = "#f9e2af"
+blue = "#89b4fa"
+magenta = "#f5c2e7"
+cyan = "#94e2d5"
+white = "#bac2de"
+
+[colors.bright]
+black = "#585b70"
+red = "#f38ba8"
+green = "#a6e3a1"
+yellow = "#f9e2af"
+blue = "#89b4fa"
+magenta = "#f5c2e7"
+cyan = "#94e2d5"
+white = "#a6adc8"

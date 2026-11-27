@@ -1,0 +1,96 @@
+mod app;
+mod bar;
+mod config;
+mod draw;
+mod ipc;
+mod keys;
+mod layout;
+mod lua_api;
+mod menu;
+mod overview;
+mod telemetry;
+mod wm;
+mod world;
+
+use std::io::Read;
+use std::path::PathBuf;
+
+const HELP: &str = "\
+mlcde - a light, Lua-scriptable desktop environment for X11
+
+USAGE:
+    mlcde [-c FILE]            start the window manager
+    mlcde msg <lua code>       evaluate Lua in the running instance ('-' reads stdin)
+    mlcde default-config       print the built-in default config
+    mlcde config-path          print where the config is looked up
+    mlcde telemetry-report [FILE]
+                               compare classic vs tectonic mode from the telemetry log
+
+OPTIONS:
+    -c, --config FILE          use FILE instead of ~/.config/mlcde/init.lua
+    -h, --help                 show this help
+    -V, --version              show version
+";
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let mut config: Option<PathBuf> = None;
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "-h" | "--help" => {
+                print!("{HELP}");
+                return;
+            }
+            "-V" | "--version" => {
+                println!("mlcde {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
+            "-c" | "--config" => match args.next() {
+                Some(p) => config = Some(p.into()),
+                None => die("--config needs a file"),
+            },
+            "msg" => {
+                let rest: Vec<String> = args.collect();
+                let code = if rest.len() == 1 && rest[0] == "-" {
+                    let mut s = String::new();
+                    let _ = std::io::stdin().read_to_string(&mut s);
+                    s
+                } else {
+                    rest.join(" ")
+                };
+                if code.trim().is_empty() {
+                    die("msg: no code given");
+                }
+                match ipc::send(&code) {
+                    Ok(true) => return,
+                    Ok(false) => std::process::exit(1),
+                    Err(e) => die(&e),
+                }
+            }
+            "default-config" => {
+                print!("{}", app::DEFAULT_CONFIG);
+                return;
+            }
+            "telemetry-report" => {
+                match telemetry::report(args.next().map(PathBuf::from)) {
+                    Ok(r) => print!("{r}"),
+                    Err(e) => die(&e),
+                }
+                return;
+            }
+            "config-path" => {
+                println!("{}", app::config_path(config).display());
+                return;
+            }
+            other => die(&format!("unknown argument '{other}' (see --help)")),
+        }
+    }
+    if let Err(e) = app::run(config) {
+        die(&e);
+    }
+}
+
+fn die(msg: &str) -> ! {
+    eprintln!("mlcde: {msg}");
+    std::process::exit(1);
+}

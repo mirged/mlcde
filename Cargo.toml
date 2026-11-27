@@ -1,0 +1,19 @@
+[package]
+name = "mlcde"
+version = "0.1.0"
+description = "A light, Lua-scriptable desktop environment (window manager + bar + launcher) for X11"
+license = "MIT"
+edition = "2024"
+
+[dependencies]
+ab_glyph = "0.2.32"
+libc = "0.2.191"
+mlua = { version = "0.12.3", features = ["lua54", "vendored"] }
+x11rb = { version = "0.14.0", features = ["randr", "allow-unsafe-code"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

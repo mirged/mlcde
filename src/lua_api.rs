@@ -1,0 +1,1022 @@
+//! The `de` Lua module: everything user configs and scripts can touch.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use mlua::{
+    AnyUserData, FromLuaMulti, Function, IntoLuaMulti, Lua, MetaMethod, Table, UserData, UserDataFields,
+    UserDataMethods, Value, Variadic,
+};
+use x11rb::protocol::xproto::Window;
+
+use crate::config::parse_color;
+use crate::keys;
+use crate::layout::Rect;
+use crate::wm::{
+    ButtonAction, ButtonBinding, Core, KeyBinding, LayoutDef, LayoutKind, Segment, Signal, TimerAction, Widget,
+};
+
+pub type Shared = Rc<RefCell<Core>>;
+
+fn rt(msg: impl Into<String>) -> mlua::Error {
+    mlua::Error::runtime(msg.into())
+}
+
+/// Wraps a closure operating on `&mut Core` as a Lua function.
+fn func<A, R, F>(lua: &Lua, core: &Shared, f: F) -> mlua::Result<Function>
+where
+    A: FromLuaMulti,
+    R: IntoLuaMulti,
+    F: Fn(&Lua, &mut Core, A) -> mlua::Result<R> + 'static,
+{
+    let core = core.clone();
+    lua.create_function(move |lua, a: A| {
+        let mut c = core.try_borrow_mut().map_err(|_| rt("de API called re-entrantly"))?;
+        f(lua, &mut c, a)
+    })
+}
+
+// ----------------------------------------------------------------------
+// Clients
+
+#[derive(Clone)]
+pub struct LuaClient {
+    pub win: Window,
+    pub core: Shared,
+}
+
+impl LuaClient {
+    fn read<R>(&self, f: impl FnOnce(&Core, &crate::wm::Client) -> R) -> Option<R> {
+        let core = self.core.borrow();
+        core.clients.get(&self.win).map(|c| f(&core, c))
+    }
+    fn write(&self, f: impl FnOnce(&mut Core, Window)) -> mlua::Result<()> {
+        let mut core = self.core.try_borrow_mut().map_err(|_| rt("de API called re-entrantly"))?;
+        if core.clients.contains_key(&self.win) {
+            f(&mut core, self.win);
+        }
+        Ok(())
+    }
+}
+
+impl UserData for LuaClient {
+    fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
+        fields.add_field_method_get("id", |_, this| Ok(this.win));
+        fields.add_field_method_get("valid", |_, this| Ok(this.read(|_, _| ()).is_some()));
+        fields.add_field_method_get("class", |_, this| Ok(this.read(|_, c| c.class.clone())));
+        fields.add_field_method_get("instance", |_, this| Ok(this.read(|_, c| c.instance.clone())));
+        fields.add_field_method_get("title", |_, this| Ok(this.read(|_, c| c.title.clone())));
+        fields.add_field_method_get("workspace", |_, this| Ok(this.read(|_, c| c.ws + 1)));
+        fields.add_field_method_get("floating", |_, this| Ok(this.read(|_, c| c.floating)));
+        fields.add_field_method_get("fullscreen", |_, this| Ok(this.read(|_, c| c.fullscreen)));
+        fields.add_field_method_get("urgent", |_, this| Ok(this.read(|_, c| c.urgent)));
+        fields.add_field_method_get("fixed", |_, this| Ok(this.read(|_, c| c.fixed)));
+        fields.add_field_method_get("transient", |_, this| Ok(this.read(|_, c| c.transient_for.is_some())));
+        fields.add_field_method_get("focused", |_, this| Ok(this.read(|core, c| core.focused == Some(c.win))));
+        fields.add_field_method_get("visible", |_, this| Ok(this.read(|core, c| core.ws_monitor(c.ws).is_some())));
+        fields.add_field_method_get("geometry", |lua, this| match this.read(|_, c| c.geom) {
+            Some(g) => rect_table(lua, g).map(Value::Table),
+            None => Ok(Value::Nil),
+        });
+        fields.add_field_method_get("pinned", |_, this| Ok(this.read(|_, c| c.pinned)));
+        fields.add_field_method_get("on_screen", |_, this| Ok(this.read(|core, c| core.on_screen(c.win))));
+        // World position of the outer corner, and the client (inner) size, like `geometry`.
+        fields.add_field_method_get("world_geometry", |lua, this| {
+            match this.read(|core, c| (core.tectonic() && c.world.w > 0).then(|| world_to_api(core, c.world))) {
+                Some(Some(g)) => rect_table(lua, g).map(Value::Table),
+                _ => Ok(Value::Nil),
+            }
+        });
+    }
+
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_method("close", |_, this, ()| this.write(|c, w| c.close(w)));
+        methods.add_method("kill", |_, this, ()| this.write(|c, w| c.kill(w)));
+        methods.add_method("focus", |_, this, ()| {
+            this.write(|c, w| {
+                let ws = c.clients[&w].ws;
+                if c.ws_monitor(ws).is_none() {
+                    c.view(ws);
+                }
+                c.focus_and_reveal(w);
+                c.dirty_layout = true;
+            })
+        });
+        methods.add_method("reveal", |_, this, ()| {
+            let mut r = false;
+            this.write(|c, w| r = c.reveal(w, true))?;
+            Ok(r)
+        });
+        methods.add_method("set_world_geometry", |_, this, (t, opts): (Table, Option<Table>)| {
+            let settle = match &opts {
+                Some(o) => o.get::<Option<bool>>("settle")?.unwrap_or(true),
+                None => true,
+            };
+            let (x, y, w_, h): (Option<i32>, Option<i32>, Option<i32>, Option<i32>) =
+                (t.get("x")?, t.get("y")?, t.get("w")?, t.get("h")?);
+            this.write(|c, w| {
+                if !c.tectonic() {
+                    return;
+                }
+                let cur = world_to_api(c, c.clients[&w].world);
+                let g = Rect::new(x.unwrap_or(cur.x), y.unwrap_or(cur.y), w_.unwrap_or(cur.w), h.unwrap_or(cur.h));
+                let r = api_to_world(c, g);
+                c.set_world_rect(w, r, settle);
+            })
+        });
+        methods.add_method("nudge", |_, this, (dx, dy): (i32, i32)| {
+            this.write(|c, w| {
+                if !c.tectonic() {
+                    return;
+                }
+                let mut r = c.clients[&w].world;
+                r.x += dx;
+                r.y += dy;
+                c.telemetry.tax("move");
+                c.telemetry.rescue_check(w);
+                c.set_world_rect(w, r, true);
+                c.reveal(w, false);
+            })
+        });
+        methods.add_method("resize_by", |_, this, (dw, dh): (i32, i32)| {
+            this.write(|c, w| {
+                if !c.tectonic() {
+                    return;
+                }
+                let mut r = c.clients[&w].world;
+                r.w = (r.w + dw).max(60);
+                r.h = (r.h + dh).max(40);
+                c.telemetry.tax("resize");
+                c.set_world_rect(w, r, true);
+                c.reveal(w, false);
+            })
+        });
+        methods.add_method("set_pinned", |_, this, b: bool| this.write(|c, w| c.set_pinned(w, b)));
+        methods.add_method("toggle_pinned", |_, this, ()| {
+            this.write(|c, w| {
+                let p = c.clients[&w].pinned;
+                c.set_pinned(w, !p)
+            })
+        });
+        methods.add_method("move_to", |_, this, ws: usize| this.write(|c, w| c.move_to_ws(w, ws.saturating_sub(1))));
+        methods.add_method("set_floating", |_, this, b: bool| this.write(|c, w| c.set_floating(w, b)));
+        methods.add_method("toggle_floating", |_, this, ()| {
+            this.write(|c, w| {
+                let f = c.clients[&w].floating;
+                c.set_floating(w, !f)
+            })
+        });
+        methods.add_method("set_fullscreen", |_, this, b: bool| this.write(|c, w| c.set_fullscreen(w, b)));
+        methods.add_method("toggle_fullscreen", |_, this, ()| {
+            this.write(|c, w| {
+                let f = c.clients[&w].fullscreen;
+                c.set_fullscreen(w, !f)
+            })
+        });
+        methods.add_method("set_geometry", |_, this, t: Table| {
+            let x: Option<i32> = t.get("x")?;
+            let y: Option<i32> = t.get("y")?;
+            let w_: Option<i32> = t.get("w")?;
+            let h: Option<i32> = t.get("h")?;
+            this.write(|c, w| {
+                if c.tectonic() && !c.clients[&w].pinned {
+                    // screen coordinates, like `geometry`; the window stays in the world
+                    let (cx, cy) = c.world.camera.target_i();
+                    let cur = world_to_api(c, c.clients[&w].world);
+                    let g = Rect::new(
+                        x.map(|v| v + cx).unwrap_or(cur.x),
+                        y.map(|v| v + cy).unwrap_or(cur.y),
+                        w_.unwrap_or(cur.w),
+                        h.unwrap_or(cur.h),
+                    );
+                    let r = api_to_world(c, g);
+                    c.set_world_rect(w, r, true);
+                    return;
+                }
+                let cl = c.clients.get_mut(&w).unwrap();
+                cl.floating = true;
+                let g = &mut cl.float_geom;
+                g.x = x.unwrap_or(g.x);
+                g.y = y.unwrap_or(g.y);
+                g.w = w_.unwrap_or(g.w).max(1);
+                g.h = h.unwrap_or(g.h).max(1);
+                c.dirty_layout = true;
+            })
+        });
+        methods.add_method("center", |_, this, ()| {
+            this.write(|c, w| {
+                if c.tectonic() && !c.clients[&w].pinned {
+                    let vp = c.viewport(c.mon);
+                    let mut r = c.clients[&w].world;
+                    r.x = vp.x + (vp.w - r.w) / 2;
+                    r.y = vp.y + (vp.h - r.h) / 2;
+                    c.set_world_rect(w, r, true);
+                    return;
+                }
+                let mi = c.monitor_for_rect(&c.clients[&w].float_geom);
+                let a = c.work_area(mi);
+                let g = &mut c.clients.get_mut(&w).unwrap().float_geom;
+                g.x = a.x + (a.w - g.w) / 2;
+                g.y = a.y + (a.h - g.h) / 2;
+                c.dirty_layout = true;
+            })
+        });
+        methods.add_method("zoom", |_, this, ()| {
+            this.write(|c, w| {
+                c.focus(Some(w));
+                c.zoom()
+            })
+        });
+        methods.add_method("raise", |_, this, ()| {
+            this.write(|c, w| {
+                use x11rb::protocol::xproto::{ConfigureWindowAux, ConnectionExt, StackMode};
+                let _ = c.conn.configure_window(w, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
+            })
+        });
+        methods.add_method("set_border_color", |_, this, col: String| {
+            let col = parse_color(&col).map_err(rt)?;
+            this.write(|c, w| {
+                use x11rb::protocol::xproto::{ChangeWindowAttributesAux, ConnectionExt};
+                let _ = c
+                    .conn
+                    .change_window_attributes(w, &ChangeWindowAttributesAux::new().border_pixel(col | 0xff00_0000));
+            })
+        });
+        methods.add_meta_method(MetaMethod::Eq, |_, this, other: AnyUserData| {
+            Ok(other.borrow::<LuaClient>().map(|o| o.win == this.win).unwrap_or(false))
+        });
+        methods.add_meta_method(MetaMethod::ToString, |_, this, ()| {
+            Ok(match this.read(|_, c| (c.class.clone(), c.title.clone())) {
+                Some((class, title)) => format!("client<{:#x} {class} \"{title}\">", this.win),
+                None => format!("client<{:#x} (gone)>", this.win),
+            })
+        });
+    }
+}
+
+pub fn client_value(lua: &Lua, core: &Shared, win: Window) -> mlua::Result<Value> {
+    if core.borrow().clients.contains_key(&win) {
+        Ok(Value::UserData(lua.create_userdata(LuaClient { win, core: core.clone() })?))
+    } else {
+        Ok(Value::Nil)
+    }
+}
+
+/// World rects are stored as outer boxes; the API speaks like `geometry`
+/// (outer corner, client size).
+fn world_to_api(core: &Core, r: Rect) -> Rect {
+    let b = 2 * core.cfg.border_width as i32;
+    Rect::new(r.x, r.y, r.w - b, r.h - b)
+}
+
+fn api_to_world(core: &Core, r: Rect) -> Rect {
+    let b = 2 * core.cfg.border_width as i32;
+    Rect::new(r.x, r.y, r.w.max(1) + b, r.h.max(1) + b)
+}
+
+fn client_arg(v: &Value) -> Option<Window> {
+    match v {
+        Value::UserData(ud) => ud.borrow::<LuaClient>().ok().map(|c| c.win),
+        Value::Integer(i) => Some(*i as Window),
+        _ => None,
+    }
+}
+
+fn rect_table(lua: &Lua, r: Rect) -> mlua::Result<Table> {
+    let t = lua.create_table()?;
+    t.set("x", r.x)?;
+    t.set("y", r.y)?;
+    t.set("w", r.w)?;
+    t.set("h", r.h)?;
+    Ok(t)
+}
+
+pub fn parse_rect(v: Value) -> mlua::Result<Rect> {
+    let t = match v {
+        Value::Table(t) => t,
+        o => return Err(rt(format!("layout must return rects, got {}", o.type_name()))),
+    };
+    let get = |k: &str, i: i64| -> mlua::Result<i32> {
+        let v: Option<f64> = t.get(k)?;
+        match v {
+            Some(v) => Ok(v.round() as i32),
+            None => Ok(t.get::<Option<f64>>(i)?.ok_or_else(|| rt(format!("rect missing '{k}'")))?.round() as i32),
+        }
+    };
+    Ok(Rect::new(get("x", 1)?, get("y", 2)?, get("w", 3)?, get("h", 4)?))
+}
+
+/// Converts a widget's Lua value into bar segments.
+pub fn parse_segments(v: Value) -> mlua::Result<Vec<Segment>> {
+    fn one(t: &Table) -> mlua::Result<Segment> {
+        let col = |k: &str| -> mlua::Result<Option<u32>> {
+            match t.get::<Option<String>>(k)? {
+                Some(s) => parse_color(&s).map(Some).map_err(rt),
+                None => Ok(None),
+            }
+        };
+        Ok(Segment { text: t.get::<Option<String>>("text")?.unwrap_or_default(), fg: col("fg")?, bg: col("bg")? })
+    }
+    Ok(match v {
+        Value::Nil | Value::Boolean(false) => vec![],
+        Value::String(s) => vec![Segment { text: s.to_str()?.to_string(), ..Default::default() }],
+        Value::Integer(_) | Value::Number(_) => {
+            vec![Segment { text: v.to_string()?, ..Default::default() }]
+        }
+        Value::Table(t) => {
+            if t.contains_key("text")? {
+                vec![one(&t)?]
+            } else {
+                let mut out = vec![];
+                for item in t.sequence_values::<Value>() {
+                    match item? {
+                        Value::Table(s) => out.push(one(&s)?),
+                        Value::String(s) => out.push(Segment { text: s.to_str()?.to_string(), ..Default::default() }),
+                        o => return Err(rt(format!("bad widget segment: {}", o.type_name()))),
+                    }
+                }
+                out
+            }
+        }
+        o => return Err(rt(format!("widget must return string or table, got {}", o.type_name()))),
+    })
+}
+
+// ----------------------------------------------------------------------
+// Process helpers
+
+pub fn spawn(cmd: &str) -> std::io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    // Double fork through sh so children are re-parented to init (no zombies).
+    let mut c = Command::new("/bin/sh");
+    c.arg("-c").arg("/bin/sh -c \"$0\" >/dev/null 2>&1 </dev/null &").arg(cmd).stdin(Stdio::null());
+    unsafe {
+        c.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    c.status().map(|_| ())
+}
+
+pub fn executables() -> Vec<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut out = std::collections::BTreeSet::new();
+    for dir in std::env::var("PATH").unwrap_or_default().split(':') {
+        let Ok(rd) = std::fs::read_dir(dir) else { continue };
+        for e in rd.flatten() {
+            let Ok(md) = e.metadata() else { continue };
+            if md.is_file()
+                && md.permissions().mode() & 0o111 != 0
+                && let Some(n) = e.file_name().to_str()
+            {
+                out.insert(n.to_string());
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
+// ----------------------------------------------------------------------
+// Installation
+
+fn animate_opt(opts: &Option<Table>) -> mlua::Result<bool> {
+    Ok(match opts {
+        Some(o) => o.get::<Option<bool>>("animate")?.unwrap_or(true),
+        None => true,
+    })
+}
+
+fn need_tectonic(c: &Core, what: &str) -> mlua::Result<()> {
+    if c.tectonic() { Ok(()) } else { Err(rt(format!("{what}: only available with mode = \"tectonic\""))) }
+}
+
+/// `de.camera`, `de.bookmark`, `de.tectonic`, `de.overview`, `de.mode`.
+fn install_world(lua: &Lua, core: &Shared, de: &Table) -> mlua::Result<()> {
+    de.set("mode", func(lua, core, |_, c, ()| Ok(c.cfg.mode.name()))?)?;
+    de.set("overview", func(lua, core, |_, c, ()| c.toggle_overview().map_err(rt))?)?;
+
+    let cam = lua.create_table()?;
+    cam.set(
+        "get",
+        func(lua, core, |_, c, ()| {
+            let (x, y) = c.world.camera.target_i();
+            Ok((x, y))
+        })?,
+    )?;
+    fn go(c: &mut Core, x: f64, y: f64, animate: bool) {
+        if animate {
+            c.move_camera(x, y, true);
+        } else {
+            c.world.camera.go((x, y), std::time::Duration::ZERO, std::time::Instant::now());
+            c.world.at_bookmark = None;
+            c.pan_user = true;
+            c.pan_pending = true;
+            c.dirty_layout = true;
+            c.dirty_bar = true;
+        }
+    }
+    cam.set(
+        "set",
+        func(lua, core, |_, c, (x, y, opts): (f64, f64, Option<Table>)| {
+            need_tectonic(c, "camera.set")?;
+            c.telemetry.tax("pan");
+            go(c, x, y, animate_opt(&opts)?);
+            Ok(())
+        })?,
+    )?;
+    cam.set(
+        "pan",
+        func(lua, core, |_, c, (dx, dy, opts): (f64, f64, Option<Table>)| {
+            need_tectonic(c, "camera.pan")?;
+            c.telemetry.tax("pan");
+            let (x, y) = c.world.camera.target;
+            go(c, x + dx, y + dy, animate_opt(&opts)?);
+            Ok(())
+        })?,
+    )?;
+    cam.set(
+        "pan_dir",
+        func(lua, core, |_, c, dir: String| {
+            need_tectonic(c, "camera.pan_dir")?;
+            let a = c.work_area(c.mon);
+            let k = c.cfg.tectonic.pan_step;
+            let (sx, sy) = ((a.w as f64 * k).round(), (a.h as f64 * k).round());
+            let (dx, dy) = match dir.as_str() {
+                "left" | "h" => (-sx, 0.0),
+                "right" | "l" => (sx, 0.0),
+                "up" | "k" => (0.0, -sy),
+                "down" | "j" => (0.0, sy),
+                o => return Err(rt(format!("camera.pan_dir: unknown direction '{o}'"))),
+            };
+            c.telemetry.tax("pan");
+            c.pan_by(dx, dy);
+            Ok(())
+        })?,
+    )?;
+    cam.set(
+        "viewport",
+        func(lua, core, |lua, c, i: Option<usize>| {
+            let i = i.map(|i| i.saturating_sub(1)).unwrap_or(c.mon);
+            if i < c.monitors.len() { Some(rect_table(lua, c.viewport(i))).transpose() } else { Ok(None) }
+        })?,
+    )?;
+    cam.set(
+        "reveal",
+        func(lua, core, |_, c, v: Value| {
+            let w = client_arg(&v).ok_or_else(|| rt("camera.reveal: expected client"))?;
+            Ok(c.reveal(w, true))
+        })?,
+    )?;
+    de.set("camera", cam)?;
+
+    let bm = lua.create_table()?;
+    bm.set(
+        "save",
+        func(lua, core, |_, c, (n, name): (u32, Option<String>)| {
+            need_tectonic(c, "bookmark.save")?;
+            c.bookmark_save(n, name);
+            Ok(())
+        })?,
+    )?;
+    bm.set(
+        "jump",
+        func(lua, core, |_, c, n: u32| {
+            need_tectonic(c, "bookmark.jump")?;
+            Ok(c.bookmark_jump(n))
+        })?,
+    )?;
+    bm.set(
+        "clear",
+        func(lua, core, |_, c, n: u32| {
+            c.world.bookmarks.remove(&n);
+            c.dirty_bar = true;
+            Ok(())
+        })?,
+    )?;
+    bm.set(
+        "get",
+        func(lua, core, |lua, c, n: u32| match c.world.bookmarks.get(&n) {
+            Some(b) => {
+                let t = lua.create_table()?;
+                t.set("x", b.x)?;
+                t.set("y", b.y)?;
+                t.set("name", b.name.clone())?;
+                Ok(Some(t))
+            }
+            None => Ok(None),
+        })?,
+    )?;
+    bm.set(
+        "list",
+        func(lua, core, |lua, c, ()| {
+            let t = lua.create_table()?;
+            for (n, b) in &c.world.bookmarks {
+                let e = lua.create_table()?;
+                e.set("n", *n)?;
+                e.set("x", b.x)?;
+                e.set("y", b.y)?;
+                e.set("name", b.name.clone())?;
+                t.push(e)?;
+            }
+            Ok(t)
+        })?,
+    )?;
+    bm.set("current", func(lua, core, |_, c, ()| Ok(c.world.at_bookmark))?)?;
+    de.set("bookmark", bm)?;
+
+    let tec = lua.create_table()?;
+    tec.set(
+        "settle",
+        func(lua, core, |_, c, v: Option<Value>| {
+            need_tectonic(c, "tectonic.settle")?;
+            let anchors: Vec<Window> = v.as_ref().and_then(client_arg).into_iter().collect();
+            c.telemetry.tax("tectonic_settle");
+            Ok(c.settle(&anchors))
+        })?,
+    )?;
+    de.set("tectonic", tec)?;
+    Ok(())
+}
+
+pub fn install(lua: &Lua, core: &Shared, is_restart: bool) -> mlua::Result<()> {
+    let de = lua.create_table()?;
+    de.set("version", env!("CARGO_PKG_VERSION"))?;
+    de.set("is_restart", is_restart)?;
+
+    de.set(
+        "config",
+        func(lua, core, |_, c, t: Table| {
+            let ch = c.cfg.apply(&t)?;
+            if ch.workspaces {
+                c.sync_workspaces();
+            }
+            if ch.font {
+                c.reload_font();
+            }
+            if ch.regrab {
+                c.dirty_grabs = true;
+            }
+            if c.started && ch.mode {
+                c.switch_mode();
+            }
+            if c.started {
+                c.sync_telemetry();
+                // live reconfiguration
+                c.update_monitors();
+                if let Some(bg) = c.cfg.background {
+                    use x11rb::protocol::xproto::{ChangeWindowAttributesAux, ConnectionExt};
+                    let _ =
+                        c.conn.change_window_attributes(c.root, &ChangeWindowAttributesAux::new().background_pixel(bg));
+                    let _ = c.conn.clear_area(false, c.root, 0, 0, 0, 0);
+                }
+                let f = c.focused;
+                c.focused = None;
+                c.focus(f);
+                c.dirty_grabs = true;
+            }
+            c.dirty_layout = true;
+            c.dirty_bar = true;
+            Ok(())
+        })?,
+    )?;
+
+    // --- bindings
+    de.set(
+        "key",
+        func(lua, core, |_, c, (spec, f, desc): (String, Function, Option<String>)| {
+            let (mods, sym) = keys::parse_key_spec(&spec, c.cfg.modkey).map_err(rt)?;
+            c.keys.retain(|k| !(k.mods == mods && k.sym == sym));
+            c.keys.push(KeyBinding { spec, mods, sym, func: f, desc: desc.unwrap_or_default() });
+            c.dirty_grabs = true;
+            Ok(())
+        })?,
+    )?;
+    de.set(
+        "unkey",
+        func(lua, core, |_, c, spec: String| {
+            let (mods, sym) = keys::parse_key_spec(&spec, c.cfg.modkey).map_err(rt)?;
+            c.keys.retain(|k| !(k.mods == mods && k.sym == sym));
+            c.dirty_grabs = true;
+            Ok(())
+        })?,
+    )?;
+    de.set(
+        "keys",
+        func(lua, core, |lua, c, ()| {
+            let t = lua.create_table()?;
+            for k in &c.keys {
+                let e = lua.create_table()?;
+                e.set("key", k.spec.clone())?;
+                e.set("desc", k.desc.clone())?;
+                e.set("fn", k.func.clone())?;
+                t.push(e)?;
+            }
+            Ok(t)
+        })?,
+    )?;
+    de.set(
+        "button",
+        func(lua, core, |_, c, (spec, action, opts): (String, Value, Option<Table>)| {
+            let (mods, button) = keys::parse_button_spec(&spec, c.cfg.modkey).map_err(rt)?;
+            let on_root = match &opts {
+                Some(t) => t.get::<Option<bool>>("root")?.unwrap_or(false),
+                None => false,
+            };
+            let action = match action {
+                Value::String(s) => match &*s.to_str()? {
+                    "move" => ButtonAction::Move,
+                    "resize" => ButtonAction::Resize,
+                    "pan" => ButtonAction::Pan,
+                    o => return Err(rt(format!("unknown button action '{o}' (move|resize|pan|function)"))),
+                },
+                Value::Function(f) => ButtonAction::Lua(f),
+                o => return Err(rt(format!("button action must be string or function, got {}", o.type_name()))),
+            };
+            c.buttons.retain(|b| !(b.mods == mods && b.button == button && b.on_root == on_root));
+            c.buttons.push(ButtonBinding { mods, button, action, on_root });
+            c.dirty_grabs = true;
+            Ok(())
+        })?,
+    )?;
+
+    // --- hooks & timers
+    de.set(
+        "on",
+        func(lua, core, |_, c, (name, f): (String, Function)| {
+            const KNOWN: &[&str] = &[
+                "startup",
+                "manage",
+                "unmanage",
+                "focus",
+                "workspace",
+                "layout",
+                "title",
+                "urgent",
+                "bar_click",
+                "monitors",
+                "camera_move",
+                "geometry_change",
+            ];
+            if !KNOWN.contains(&name.as_str()) {
+                return Err(rt(format!("unknown event '{name}' (known: {})", KNOWN.join(", "))));
+            }
+            c.hooks.entry(name).or_default().push(f);
+            Ok(())
+        })?,
+    )?;
+    de.set(
+        "timer",
+        func(lua, core, |_, c, (secs, f, repeat): (f64, Function, Option<bool>)| {
+            Ok(c.add_timer(secs, repeat.unwrap_or(false), TimerAction::Call(f)))
+        })?,
+    )?;
+    de.set(
+        "cancel",
+        func(lua, core, |_, c, id: u64| {
+            c.timers.retain(|t| t.id != id);
+            Ok(())
+        })?,
+    )?;
+
+    // --- process / session
+    de.set("spawn", lua.create_function(|_, cmd: String| spawn(&cmd).map_err(|e| rt(format!("spawn '{cmd}': {e}"))))?)?;
+    de.set(
+        "quit",
+        func(lua, core, |_, c, ()| {
+            c.running = false;
+            Ok(())
+        })?,
+    )?;
+    de.set(
+        "restart",
+        func(lua, core, |_, c, ()| {
+            c.running = false;
+            c.restart = true;
+            Ok(())
+        })?,
+    )?;
+    de.set(
+        "log",
+        lua.create_function(|_, args: Variadic<Value>| {
+            let parts: Vec<String> = args.iter().map(|v| v.to_string().unwrap_or_else(|_| format!("{v:?}"))).collect();
+            eprintln!("mlcde[lua]: {}", parts.join(" "));
+            Ok(())
+        })?,
+    )?;
+    de.set(
+        "notify",
+        func(lua, core, |_, c, msg: String| {
+            c.error = Some((msg, std::time::Instant::now()));
+            c.dirty_bar = true;
+            Ok(())
+        })?,
+    )?;
+    de.set("status", func(lua, core, |_, c, ()| Ok(c.status_text.clone()))?)?;
+    de.set(
+        "load_defaults",
+        lua.create_function(|lua, ()| lua.load(crate::app::DEFAULT_CONFIG).set_name("@default.lua").exec())?,
+    )?;
+
+    // --- clients
+    {
+        let core2 = core.clone();
+        de.set(
+            "focused",
+            lua.create_function(move |lua, ()| {
+                let f = core2.borrow().focused;
+                match f {
+                    Some(w) => client_value(lua, &core2, w),
+                    None => Ok(Value::Nil),
+                }
+            })?,
+        )?;
+        let core2 = core.clone();
+        de.set("client", lua.create_function(move |lua, id: Window| client_value(lua, &core2, id))?)?;
+        let core2 = core.clone();
+        de.set(
+            "clients",
+            lua.create_function(move |lua, ws: Option<usize>| {
+                let wins: Vec<Window> = {
+                    let c = core2.borrow();
+                    match ws {
+                        Some(n) => c.workspaces.get(n.wrapping_sub(1)).map(|w| w.clients.clone()).unwrap_or_default(),
+                        None => c.workspaces.iter().flat_map(|w| w.clients.iter().copied()).collect(),
+                    }
+                };
+                let t = lua.create_table()?;
+                for w in wins {
+                    t.push(client_value(lua, &core2, w)?)?;
+                }
+                Ok(t)
+            })?,
+        )?;
+    }
+    de.set(
+        "focus",
+        func(lua, core, |_, c, v: Value| {
+            match &v {
+                Value::String(s) => match &*s.to_str()? {
+                    "next" | "down" | "right" => c.focus_step(1),
+                    "prev" | "up" | "left" => c.focus_step(-1),
+                    o => return Err(rt(format!("de.focus: unknown direction '{o}'"))),
+                },
+                Value::Integer(d) => c.focus_step(*d as i32),
+                other => {
+                    let w = client_arg(other).ok_or_else(|| rt("de.focus: expected direction or client"))?;
+                    c.focus_and_reveal(w);
+                    c.dirty_layout = true;
+                }
+            }
+            Ok(())
+        })?,
+    )?;
+    de.set(
+        "swap",
+        func(lua, core, |_, c, dir: Value| {
+            let d = match dir {
+                Value::String(s) if &*s.to_str()? == "prev" => -1,
+                Value::Integer(i) => i as i32,
+                _ => 1,
+            };
+            c.swap_step(d);
+            Ok(())
+        })?,
+    )?;
+    de.set(
+        "zoom",
+        func(lua, core, |_, c, ()| {
+            c.zoom();
+            Ok(())
+        })?,
+    )?;
+
+    // --- workspaces
+    let ws = lua.create_table()?;
+    ws.set(
+        "view",
+        func(lua, core, |_, c, n: usize| {
+            c.view(n.saturating_sub(1));
+            Ok(())
+        })?,
+    )?;
+    ws.set("current", func(lua, core, |_, c, ()| Ok(c.cur_ws() + 1))?)?;
+    ws.set("count", func(lua, core, |_, c, ()| Ok(c.workspaces.len()))?)?;
+    ws.set("name", func(lua, core, |_, c, n: usize| Ok(c.workspaces.get(n.wrapping_sub(1)).map(|w| w.name.clone())))?)?;
+    ws.set(
+        "rename",
+        func(lua, core, |_, c, (n, name): (usize, String)| {
+            if let Some(i) = n.checked_sub(1).filter(|&i| i < c.cfg.workspaces.len()) {
+                c.cfg.workspaces[i] = name;
+                c.sync_workspaces();
+            }
+            Ok(())
+        })?,
+    )?;
+    ws.set(
+        "previous",
+        func(lua, core, |_, c, ()| {
+            let p = c.monitors[c.mon].prev_ws;
+            c.view(p);
+            Ok(())
+        })?,
+    )?;
+    ws.set(
+        "move_focused",
+        func(lua, core, |_, c, n: usize| {
+            if let Some(f) = c.focused {
+                c.move_to_ws(f, n.saturating_sub(1));
+            }
+            Ok(())
+        })?,
+    )?;
+    de.set("workspace", ws)?;
+
+    // --- layouts
+    let lay = lua.create_table()?;
+    lay.set(
+        "set",
+        func(lua, core, |_, c, name: String| {
+            let i = c.layout_index(&name).ok_or_else(|| rt(format!("unknown layout '{name}'")))?;
+            c.set_layout(i);
+            Ok(())
+        })?,
+    )?;
+    lay.set(
+        "cycle",
+        func(lua, core, |_, c, d: Option<i32>| {
+            let ws = c.cur_ws();
+            let n = c.layouts.len() as i32;
+            let i = (c.workspaces[ws].layout as i32 + d.unwrap_or(1)).rem_euclid(n) as usize;
+            c.set_layout(i);
+            Ok(())
+        })?,
+    )?;
+    lay.set("current", func(lua, core, |_, c, ()| Ok(c.layouts[c.workspaces[c.cur_ws()].layout].name.clone()))?)?;
+    lay.set("list", func(lua, core, |_, c, ()| Ok(c.layouts.iter().map(|l| l.name.clone()).collect::<Vec<_>>()))?)?;
+    lay.set(
+        "register",
+        func(lua, core, |_, c, (name, symbol, f): (String, String, Function)| {
+            let def = LayoutDef { name: name.clone(), symbol, kind: LayoutKind::Lua(f) };
+            match c.layout_index(&name) {
+                Some(i) => c.layouts[i] = def,
+                None => c.layouts.push(def),
+            }
+            c.dirty_layout = true;
+            Ok(())
+        })?,
+    )?;
+    lay.set(
+        "inc_ratio",
+        func(lua, core, |_, c, d: f32| {
+            let ws = c.cur_ws();
+            let r = &mut c.workspaces[ws].ratio;
+            *r = (*r + d).clamp(0.05, 0.95);
+            c.dirty_layout = true;
+            Ok(())
+        })?,
+    )?;
+    lay.set(
+        "inc_master",
+        func(lua, core, |_, c, d: i32| {
+            let ws = c.cur_ws();
+            let m = &mut c.workspaces[ws].nmaster;
+            *m = (*m as i32 + d).max(0) as usize;
+            c.dirty_layout = true;
+            Ok(())
+        })?,
+    )?;
+    de.set("layout", lay)?;
+
+    // --- monitors
+    let mon = lua.create_table()?;
+    mon.set(
+        "focus",
+        func(lua, core, |_, c, d: Option<i32>| {
+            c.focus_monitor(d.unwrap_or(1));
+            Ok(())
+        })?,
+    )?;
+    mon.set("count", func(lua, core, |_, c, ()| Ok(c.monitors.len()))?)?;
+    mon.set("current", func(lua, core, |_, c, ()| Ok(c.mon + 1))?)?;
+    mon.set(
+        "geometry",
+        func(lua, core, |lua, c, i: Option<usize>| {
+            let i = i.map(|i| i.saturating_sub(1)).unwrap_or(c.mon);
+            c.monitors.get(i).map(|m| rect_table(lua, m.rect)).transpose()
+        })?,
+    )?;
+    mon.set(
+        "workarea",
+        func(lua, core, |lua, c, i: Option<usize>| {
+            let i = i.map(|i| i.saturating_sub(1)).unwrap_or(c.mon);
+            if i < c.monitors.len() { Some(rect_table(lua, c.work_area(i))).transpose() } else { Ok(None) }
+        })?,
+    )?;
+    mon.set(
+        "send_focused",
+        func(lua, core, |_, c, d: Option<i32>| {
+            let n = c.monitors.len() as i32;
+            if let (Some(f), true) = (c.focused, n > 1) {
+                let target = (c.mon as i32 + d.unwrap_or(1)).rem_euclid(n) as usize;
+                let ws = c.monitors[target].ws;
+                c.move_to_ws(f, ws);
+            }
+            Ok(())
+        })?,
+    )?;
+    de.set("monitor", mon)?;
+
+    // --- bar
+    let bar = lua.create_table()?;
+    bar.set(
+        "widget",
+        func(lua, core, |_, c, t: Table| {
+            let name: String = t.get("name").map_err(|_| rt("bar.widget: 'name' is required"))?;
+            if ["workspaces", "layout", "title", "status", "radar"].contains(&name.as_str()) {
+                return Err(rt(format!("bar.widget: '{name}' is a built-in widget name")));
+            }
+            let update: Option<Function> = t.get("update")?;
+            let on_click: Option<Function> = t.get("on_click")?;
+            let interval: Option<f64> = t.get("interval")?;
+            let content = parse_segments(t.get::<Value>("text")?)?;
+            if let Some(old) = c.widgets.iter().position(|w| w.name == name) {
+                if let Some(id) = c.widgets[old].timer {
+                    c.timers.retain(|t| t.id != id);
+                }
+                c.widgets.remove(old);
+            }
+            let timer = match (&update, interval) {
+                (Some(_), Some(iv)) => Some(c.add_timer(iv, true, TimerAction::Widget(name.clone()))),
+                _ => None,
+            };
+            if update.is_some() {
+                c.signals.push_back(Signal::WidgetUpdate(name.clone()));
+            }
+            c.widgets.push(Widget { name, content, update, on_click, timer });
+            c.dirty_bar = true;
+            Ok(())
+        })?,
+    )?;
+    bar.set(
+        "set",
+        func(lua, core, |_, c, (name, v): (String, Value)| {
+            let segs = parse_segments(v)?;
+            let w = c.widgets.iter_mut().find(|w| w.name == name).ok_or_else(|| rt(format!("no widget '{name}'")))?;
+            w.content = segs;
+            c.dirty_bar = true;
+            Ok(())
+        })?,
+    )?;
+    bar.set(
+        "update",
+        func(lua, core, |_, c, name: String| {
+            c.signals.push_back(Signal::WidgetUpdate(name));
+            Ok(())
+        })?,
+    )?;
+    bar.set(
+        "toggle",
+        func(lua, core, |_, c, ()| {
+            c.cfg.bar.enabled = !c.cfg.bar.enabled;
+            c.update_monitors();
+            Ok(())
+        })?,
+    )?;
+    bar.set(
+        "redraw",
+        func(lua, core, |_, c, ()| {
+            c.dirty_bar = true;
+            Ok(())
+        })?,
+    )?;
+    de.set("bar", bar)?;
+
+    // --- menu
+    de.set(
+        "menu",
+        func(lua, core, |_, c, t: Table| {
+            let items: Vec<String> = match t.get::<Value>("items")? {
+                Value::Table(it) => it.sequence_values::<String>().collect::<mlua::Result<_>>()?,
+                Value::Nil => vec![],
+                o => return Err(rt(format!("menu.items must be a list, got {}", o.type_name()))),
+            };
+            let on_select: Function = t.get("on_select").map_err(|_| rt("menu: 'on_select' function is required"))?;
+            let on_cancel: Option<Function> = t.get("on_cancel")?;
+            let prompt: String = t.get::<Option<String>>("prompt")?.unwrap_or_default();
+            let allow_custom: bool = t.get::<Option<bool>>("allow_custom")?.unwrap_or(false);
+            c.open_menu(prompt, items, on_select, on_cancel, allow_custom).map_err(rt)
+        })?,
+    )?;
+
+    install_world(lua, core, &de)?;
+
+    // --- util
+    let util = lua.create_table()?;
+    util.set("executables", lua.create_function(|_, ()| Ok(executables()))?)?;
+    de.set("util", util)?;
+
+    lua.globals().set("de", de)?;
+    Ok(())
+}

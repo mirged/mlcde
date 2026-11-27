@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=mlcde
+Comment=Light, Lua-scriptable desktop environment
+Exec=mlcde
+TryExec=mlcde
+Type=Application
+DesktopNames=mlcde

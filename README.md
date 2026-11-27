@@ -1,0 +1,260 @@
+# mlcde
+
+A light desktop environment for X11 that you configure and script in Lua. It is
+written in Rust and is a single ~1.6 MB binary that uses about 7 MB of RAM.
+
+It includes:
+
+- **Tectonic mode (the default): an endless 2D desk instead of workspaces.**
+  Windows keep the size you give them and live at fixed spots on an unbounded
+  plane; the monitors are a camera you pan over it. Windows never overlap:
+  moving or resizing one pushes its neighbours aside like tectonic plates
+  (and they slide there in ~120 ms, so you can follow them). See
+  [Tectonic mode](#tectonic-mode).
+- **Classic mode: a tiling and floating window manager.** Layouts: `tile`, `bstack`,
+  `monocle`, `grid`, `centered`, `float`, and the Lua-defined `dwindle` and
+  `columns`. You can add more layouts in Lua. It also has gaps, smart borders,
+  rules, Mod+drag to move or resize, and urgency hints.
+- **A status bar on each monitor.** Widgets are built in (`workspaces`,
+  `layout`, `title`, `status`, and the tectonic `radar`:
+  `cam (1240, -320) · 3 here / 6 away ↖1 →3 ↓2`) or written in Lua, and can have timers, colors
+  and click handlers.
+- **A dmenu-style menu** for the app launcher, window switcher, key-binding
+  help, session menu, or any list you build in Lua.
+- **Multi-monitor support** through RandR, xmonad-style (each monitor shows
+  one workspace).
+- **EWMH/ICCCM support,** so `wmctrl`, `xdotool`, fullscreen requests,
+  dialogs, docks/struts (polybar etc.) and `_NET_ACTIVE_WINDOW` all work.
+- **IPC.** `mlcde msg '<lua>'` evaluates Lua inside the running session.
+- **Restart in place.** Windows keep their workspace, floating state, world
+  position and the camera, even after you replace the binary.
+- **Telemetry for an honest A/B test** of tectonic vs classic mode
+  (`mlcde telemetry-report`).
+
+## Build and install
+
+```sh
+cargo build --release
+sudo install -Dm755 target/release/mlcde /usr/local/bin/mlcde
+sudo install -Dm644 mlcde.desktop /usr/share/xsessions/mlcde.desktop   # for display managers
+```
+
+You can also start it from `~/.xinitrc` with `exec mlcde`. Lua 5.4 is vendored
+(built in), so it has no runtime dependencies besides X11 and `fc-match` (used
+for font lookup).
+
+## Configuration
+
+Your config lives at `~/.config/mlcde/init.lua`. If that file doesn't exist,
+the built-in default is used. To get a copy you can edit:
+
+```sh
+mlcde default-config > ~/.config/mlcde/init.lua
+```
+
+Or keep the defaults and override only what you need (see `examples/init.lua`):
+
+```lua
+de.load_defaults()
+de.config { gap = 10, bar = { position = "bottom" } }
+de.key("Mod+e", function() de.spawn("thunar") end, "file manager")
+```
+
+If your config has an error, the error is shown in the bar and the default
+config is loaded instead, so you never lose your key bindings. Reload with
+**Mod+Shift+r**.
+
+### Default keys, tectonic mode (Mod = Super)
+
+| Key | Action |
+| --- | --- |
+| Mod+Return / Mod+p / Mod+/ | terminal (`$TERMINAL`, else the best installed: alacritty, kitty, … xterm) / launcher / key help |
+| Mod+Tab | compass switcher: nearest windows first, with direction and distance |
+| Mod+h / j / k / l | pan the camera 45% of the screen |
+| Mod+Left / Down / Up / Right | focus the nearest window in that direction (the camera follows) |
+| Mod+Shift+h / j / k / l | move the focused window (neighbours make room) |
+| Mod+Control+h / l / k / j | narrower / wider / shorter / taller |
+| Mod+space | centre the camera on the focused window |
+| Mod+1..9 | go to district n (an unset one is saved from the current view) |
+| Mod+Shift+1..9 | save the current view as district n and name it |
+| Mod+Control+1..9 | send the focused window to district n and follow it |
+| Mod+o | satellite map of the whole world (also: click the radar in the bar) |
+| Mod+s | settle plates (resolve any overlap) |
+| Mod+Shift+p | pin the window to the screen (it stays put while the world pans) |
+| Mod+Shift+space / Mod+f | toggle floating (above the plates, no pushing) / fullscreen |
+| drag or scroll empty desktop | pan (Shift+scroll: sideways); Mod+Shift+drag pans from anywhere |
+| Mod+drag left/right | move/resize; on release the window becomes the anchor and the rest settles |
+| Mod+Shift+e | session menu, including "switch mode" |
+
+### Default keys, classic mode
+
+| Key | Action |
+| --- | --- |
+| Mod+Return | terminal (`$TERMINAL`, else the best installed one) |
+| Mod+p / Mod+Tab / Mod+/ | launcher / window switcher / key help |
+| Mod+j / Mod+k | focus next/prev; add Shift to swap |
+| Mod+space | swap focused window with master |
+| Mod+h / Mod+l | shrink/grow master |
+| Mod+i / Mod+d | more/fewer master windows |
+| Mod+t b m g c s / Mod+n | set layout / cycle layouts |
+| Mod+Shift+space / Mod+f | toggle floating / toggle fullscreen |
+| Mod+1..9 | view workspace; with Shift: move window there; with Ctrl: move it and follow |
+| Mod+, / Mod+. | focus prev/next monitor; add Shift to send the window there |
+| Mod+Shift+q | close window |
+| Mod+Shift+b | toggle bar |
+| Mod+Shift+e | session menu (reload, quit, lock, suspend, power) |
+| Mod+drag left/right | move/resize (makes the window floating) |
+
+## Tectonic mode
+
+```lua
+de.config {
+  mode = "tectonic",              -- or "classic"; MLCDE_MODE=classic also works with the default config
+  tectonic = {
+    gap = 16,                     -- space kept between windows
+    spawn = "free",               -- "free": nearest empty spot, nothing moves, the camera follows
+                                  -- "push": middle of the view, neighbours pushed aside
+    animation_ms = 120,           -- 0 = instant
+    pan_step = 0.45,
+    push_radius = 0,              -- only windows this close to the moved one get pushed (0 = all)
+    iterations = 16,              -- solver passes
+    min_width = 320, min_height = 200,
+  },
+}
+```
+
+- **Coordinates.** Each window has a world rect (i32, never clamped). On screen
+  it is at `world - camera`. All monitors share one camera, offset by their
+  RandR position. X11 positions are 16-bit, so anything far away is parked
+  at ±16000 instead of wrapping around onto the screen.
+- **The solver.** Overlapping windows are pushed apart along the axis that
+  needs the shorter move. The window you just moved, resized or opened is the
+  anchor and never moves. Two other windows split the push 50/50. If 16
+  passes don't settle a dense pile, a last "ripple" pass pushes windows
+  outward from the anchor one at a time, so no overlap is ever left. Window
+  sizes never change.
+- **What takes part.** Floating windows and dialogs (placed over their
+  parent) sit above the plates without pushing. Pinned and fullscreen windows
+  live in screen space.
+- **Focus while moving.** EnterNotify is ignored while the camera or the
+  plates glide. When a pan you made lands, the window under the pointer gets
+  focus (with focus-follows-mouse). Focusing a half-visible window with a
+  click, the switcher or the keyboard pans the camera just far enough to show
+  all of it.
+- **Switching modes** (Mod+Shift+e → switch mode) restarts in place. Going
+  tectonic, workspace n becomes district n (bookmark n, one screen-width
+  apart going east) and the windows on screen stay put. Going classic, all
+  windows land in workspace 1.
+
+### Telemetry
+
+With `telemetry = true` (the default config sets it), mlcde appends events to
+`~/.local/share/mlcde/telemetry.csv` (`telemetry_file` overrides). It records
+window ids and action names only, never titles or classes. It logs focus
+changes with dwell time, "WM tax" (pans, jumps, moves, resizes, swaps,
+workspace switches, layout changes, manual settles), thrash (3 focus changes
+in a row each under 2.5 s), every solver push, and rescues (going back to a
+pushed window within 10 s). Use each mode for a few days, then:
+
+```sh
+mlcde telemetry-report        # thrash/hr, tax/hr, rescue rate, median dwell, pass/fail per criterion
+```
+
+## Lua API
+
+Workspaces, monitors and districts are numbered from 1.
+
+```lua
+de.config{...}                       -- all options: see `mlcde default-config`
+de.key("Mod+Shift+x", fn, "desc")    de.unkey(spec)    de.keys()
+de.button("Mod+1", "move"|"resize"|fn(client), {root=bool})
+de.on(event, fn)   -- startup manage unmanage focus workspace layout title urgent bar_click monitors
+                   -- camera_move(x, y) geometry_change(client)
+de.timer(secs, fn, repeat)  de.every(secs, fn)  de.after(secs, fn)  de.cancel(id)
+de.spawn(cmd)  de.spawn_once(cmd)  de.quit()  de.restart()  de.notify(msg)  de.log(...)
+
+de.focused()  de.clients([ws])  de.client(id)
+de.focus("next"|"prev"|client)  de.swap("next"|"prev")  de.zoom()
+-- client fields: id class instance title workspace floating fullscreen urgent focused visible geometry
+--                pinned on_screen world_geometry (tectonic: world x,y of the outer corner, client w,h)
+-- client methods: close kill focus move_to(ws) set_floating toggle_floating set_fullscreen
+--                 toggle_fullscreen set_geometry{x,y,w,h} center raise zoom set_border_color
+--                 tectonic: set_world_geometry({x,y,w,h}, {settle=true}) nudge(dx,dy) resize_by(dw,dh)
+--                           set_pinned(b) toggle_pinned() reveal()
+
+de.workspace.view(n) current() count() name(n) rename(n,s) previous() next() prev()
+             move_focused(n) take_focused(n)
+de.layout.set(name) cycle(d) current() list() inc_ratio(d) inc_master(d)
+de.layout.register(name, symbol, function(ctx) return { {x,y,w,h}, ... } end)
+      -- ctx: x y w h n master_count master_ratio workspace monitor clients
+de.monitor.focus(d) count() current() geometry(i) workarea(i) send_focused(d)
+
+de.mode()                                  -- "classic" | "tectonic"
+de.camera.get() -> x, y   set(x, y, {animate=true})   pan(dx, dy, {animate=true})
+          pan_dir("left"|"right"|"up"|"down")   viewport([mon]) -> world rect   reveal(c)
+de.bookmark.save(n, [name]) jump(n) get(n) list() clear(n) current()
+de.tectonic.settle([anchor]) focus_dir(dir) center_on([c]) jump_or_save(n) save_bookmark(n)
+            send_to_bookmark(n)
+de.overview()  de.toggle_mode()
+
+de.bar.widget{ name=, text=, update=fn, interval=secs, on_click=fn(button) }
+de.bar.set(name, value)  de.bar.update(name)  de.bar.toggle()
+   -- a value is a "string", {text=, fg=, bg=}, or a list of those
+de.menu{ prompt=, items={...}, on_select=fn(text, index), on_cancel=fn, allow_custom=bool }
+de.launcher()  de.window_switcher()  de.keys_help()  de.choose(prompt, {label = fn|cmd})
+de.rule{ match={class=, instance=, title=}, workspace=, floating=, fullscreen=, center=, geometry=, follow=, callback= }
+de.widgets.clock(fmt) cpu() mem() battery(name) command(name, cmd, interval)
+de.util.read(cmd) read_file(path) executables() trim(s) shell_quote(s)
+```
+
+`require` also searches the config directory, so you can split your config
+into modules.
+
+### Scripting from outside
+
+```sh
+mlcde msg 'de.focused().title'
+mlcde msg 'de.layout.set("grid")'
+mlcde msg 'de.bar.set("mail", { text = "3 new", fg = "#f9e2af" })'
+xsetroot -name "anything"          # shown by the built-in "status" widget
+```
+
+## Architecture
+
+| File | Contents |
+| --- | --- |
+| `src/wm.rs` | X11 core: managing windows, focus, workspaces, monitors, EWMH, events |
+| `src/app.rs` | main loop (`poll` on X + IPC + timers), runs queued Lua work, layout passes |
+| `src/lua_api.rs` | the `de` module |
+| `src/bar.rs`, `src/menu.rs`, `src/draw.rs` | bar, menu, software text rendering (ab_glyph) |
+| `src/layout.rs` | built-in layouts + gap logic (unit tested) |
+| `src/world/space.rs`, `anim.rs` | world model: camera, bookmarks, easing (unit tested) |
+| `src/world/tectonic.rs` | collision solver and free-spot placement (pure, unit tested) |
+| `src/world/core.rs` | tectonic mode in the WM: placement, settling, reveal, drags, arrangement, mode switch, persistence |
+| `src/overview.rs` | the satellite map overlay |
+| `src/telemetry.rs` | the CSV flight recorder and `telemetry-report` |
+| `lua/prelude.lua` | the Lua-side standard library (rules, menus, widgets, Lua layouts) |
+| `lua/default.lua` | the default config |
+
+The core never calls Lua while its state is borrowed. Instead, hooks, key
+presses, timers and Lua layouts are queued as signals and run by the main loop
+before the frame is flushed. This means Lua callbacks can safely call any `de`
+function.
+
+## Testing without logging out
+
+```sh
+Xephyr :2 -screen 1280x800 &   # mlcde waits up to 3s for the display
+DISPLAY=:2 ./target/release/mlcde
+```
+
+Apps launched from a nested mlcde open inside it even when your desktop is a
+Wayland session: mlcde drops `WAYLAND_DISPLAY` and sets `XDG_SESSION_TYPE=x11`
+for everything it starts. (`gnome-terminal` can still open on the host,
+because it asks an already-running server on the session bus to make the window.)
+
+## Not yet implemented
+
+There's no system tray (use `stalonetray` or polybar as a dock), no
+compositor (run `picom`), no wallpaper images (use `feh`/`xwallpaper`), and no
+Wayland support.
