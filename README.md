@@ -258,3 +258,7 @@ because it asks an already-running server on the session bus to make the window.
 There's no system tray (use `stalonetray` or polybar as a dock), no
 compositor (run `picom`), no wallpaper images (use `feh`/`xwallpaper`), and no
 Wayland support.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
