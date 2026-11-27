@@ -22,7 +22,8 @@
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_int, c_uint, c_ulong, c_void};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 use glow::HasContext;
 use x11_dl::glx::{GLXContext, GLXFBConfig, Glx};
@@ -558,15 +559,6 @@ impl Compositor {
         }
         self.frames += 1;
     }
-
-    /// The topmost mapped window, if it covers the whole screen and is opaque.
-    pub fn covering_window(&self) -> Option<Window> {
-        let (sw, sh) = self.size;
-        let w = *self.order.iter().rev().find(|w| self.wins.get(w).is_some_and(|c| c.mapped && !c.input_only))?;
-        let c = &self.wins[&w];
-        let (x, y, ow, oh) = c.outer();
-        (x <= 0 && y <= 0 && x + ow >= sw && y + oh >= sh && c.depth != 32).then_some(w)
-    }
 }
 
 /// GLX/GL setup, before the result is moved into the [`Compositor`].
@@ -867,16 +859,175 @@ fn restack(order: &mut Vec<Window>, w: Window, above: Window) {
     order.insert(at, w);
 }
 
+/// A compositor running on its own thread, with its own X connections.
+///
+/// The thread owns everything: an x11rb connection that watches the root's
+/// children (any number of clients may select SubstructureNotify on the root)
+/// and an Xlib connection for GLX. So a VSync'd `glXSwapBuffers`, which can
+/// block for a whole refresh, only ever stalls this thread, never the WM's
+/// input and window handling. If the thread dies its connection closes and the
+/// X server un-redirects every window by itself.
+pub struct Handle {
+    stop: Arc<AtomicBool>,
+    /// Write end of a pipe the thread polls, to wake it up for `stop`.
+    wake: c_int,
+    thread: Option<std::thread::JoinHandle<()>>,
+    pub renderer: String,
+    frames: Arc<AtomicU64>,
+}
+
+impl Handle {
+    pub fn spawn(opts: Options, bg: u32) -> Result<Handle, String> {
+        let mut fds = [0 as c_int; 2];
+        // SAFETY: fds has room for two descriptors.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+            return Err(gl_err("pipe2 failed"));
+        }
+        let (rd, wr) = (fds[0], fds[1]);
+        let stop = Arc::new(AtomicBool::new(false));
+        let frames = Arc::new(AtomicU64::new(0));
+        let (tx, rx) = std::sync::mpsc::channel::<Result<String, String>>();
+        let (stop2, frames2) = (stop.clone(), frames.clone());
+        let thread = std::thread::Builder::new()
+            .name("mlcde-compositor".into())
+            .spawn(move || run_thread(opts, bg, rd, stop2, frames2, tx))
+            .map_err(|e| gl_err(&format!("can't start a thread: {e}")))?;
+        let close = |t: std::thread::JoinHandle<()>| {
+            let _ = t.join();
+            // SAFETY: our own descriptors.
+            unsafe {
+                libc::close(rd);
+                libc::close(wr);
+            }
+        };
+        match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+            Ok(Ok(renderer)) => Ok(Handle { stop, wake: wr, thread: Some(thread), renderer, frames }),
+            Ok(Err(e)) => {
+                close(thread);
+                Err(e)
+            }
+            Err(_) => {
+                // Hung in the driver: tell it to stop and don't wait for it.
+                stop.store(true, Ordering::Relaxed);
+                Err(gl_err("GL setup timed out"))
+            }
+        }
+    }
+
+    pub fn frames(&self) -> u64 {
+        self.frames.load(Ordering::Relaxed)
+    }
+
+    pub fn stop(mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        // SAFETY: writing one byte to our own pipe.
+        unsafe { libc::write(self.wake, [1u8].as_ptr() as *const c_void, 1) };
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        // SAFETY: our own descriptor; the thread closed the read end.
+        unsafe { libc::close(self.wake) };
+    }
+}
+
+fn run_thread(
+    opts: Options,
+    bg: u32,
+    wake: c_int,
+    stop: Arc<AtomicBool>,
+    frames: Arc<AtomicU64>,
+    tx: std::sync::mpsc::Sender<Result<String, String>>,
+) {
+    use std::os::fd::AsRawFd;
+    let setup = || -> Result<(RustConnection, Compositor), String> {
+        let (conn, screen_num) = RustConnection::connect(None).map_err(|e| gl_err(&e.to_string()))?;
+        let screen = conn.setup().roots[screen_num].clone();
+        // Watch the root's children before Compositor::start lists them, so no
+        // window slips between the listing and the first event.
+        conn.change_window_attributes(
+            screen.root,
+            &ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_NOTIFY | EventMask::STRUCTURE_NOTIFY),
+        )
+        .map_err(cerr)?;
+        let owner = conn.generate_id().map_err(|e| e.to_string())?;
+        conn.create_window(
+            0,
+            owner,
+            screen.root,
+            -1,
+            -1,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_ONLY,
+            0,
+            &CreateWindowAux::new().override_redirect(1),
+        )
+        .map_err(cerr)?;
+        let c = Compositor::start(&conn, screen_num, owner, screen.root_visual, &opts)?;
+        Ok((conn, c))
+    };
+    let (conn, mut c) = match setup() {
+        Ok(x) => x,
+        Err(e) => {
+            let _ = tx.send(Err(e));
+            // SAFETY: our own descriptor.
+            unsafe { libc::close(wake) };
+            return;
+        }
+    };
+    let _ = tx.send(Ok(c.renderer.clone()));
+    // GL setup (shader compiles) frees a lot of scratch memory: give it back.
+    // SAFETY: plain glibc call.
+    unsafe { libc::malloc_trim(0) };
+    let xfd = conn.stream().as_raw_fd();
+    while !stop.load(Ordering::Relaxed) {
+        loop {
+            match conn.poll_for_event() {
+                Ok(Some(ev)) => c.handle_event(&conn, &ev),
+                Ok(None) => break,
+                Err(_) => {
+                    stop.store(true, Ordering::Relaxed); // X connection gone
+                    break;
+                }
+            }
+        }
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        c.paint(&conn, bg);
+        frames.store(c.frames, Ordering::Relaxed);
+        let _ = conn.flush();
+        // paint() may have read events while waiting for replies
+        if c.dirty {
+            continue;
+        }
+        if let Ok(Some(ev)) = conn.poll_for_event() {
+            c.handle_event(&conn, &ev);
+            continue;
+        }
+        let mut fds = [
+            libc::pollfd { fd: xfd, events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: wake, events: libc::POLLIN, revents: 0 },
+        ];
+        // SAFETY: fds is a valid array of two pollfds.
+        unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+    }
+    c.stop(&conn);
+    // SAFETY: our own descriptor.
+    unsafe { libc::close(wake) };
+}
+
 /// Compositor state kept by the WM across start/stop/suspend.
 #[derive(Default)]
 pub struct State {
-    pub active: Option<Compositor>,
+    pub active: Option<Handle>,
     /// Stopped because a fullscreen window covers the screen.
     pub suspended: bool,
     /// The last start error (logged once per configuration).
     pub error: Option<String>,
-    /// Options the running compositor was started with.
-    started_with: Option<Options>,
+    /// Options (and desktop colour) the running compositor was started with.
+    started_with: Option<(Options, u32)>,
 }
 
 impl Core {
@@ -884,13 +1035,15 @@ impl Core {
         Options { vsync: self.cfg.compositor.vsync, unredirect_fullscreen: self.cfg.compositor.unredirect_fullscreen }
     }
 
-    /// Starts, stops or suspends the compositor to match the config and screen.
-    /// Called once per main-loop turn.
+    /// Starts, stops or suspends the compositor to match the config and the
+    /// screen. Called once per main-loop turn; never blocks on painting.
     pub fn comp_update(&mut self) {
         let want = self.cfg.compositor.backend == crate::config::Backend::Gl;
         let opts = self.comp_options();
+        let bg = self.cfg.background.unwrap_or(0);
+        let key = (opts.clone(), bg);
         // config changed under a running compositor: restart it
-        if self.comp.active.is_some() && (!want || self.comp.started_with.as_ref() != Some(&opts)) {
+        if self.comp.active.is_some() && (!want || self.comp.started_with.as_ref() != Some(&key)) {
             self.comp_stop();
             self.comp.suspended = false;
         }
@@ -906,72 +1059,49 @@ impl Core {
                     .iter()
                     .any(|(&w, c)| c.fullscreen && self.is_visible(w) && c.geom.w >= sw && c.geom.h >= sh)
             };
-        if let Some(c) = self.comp.active.as_ref() {
-            if cover && c.covering_window().is_some() {
+        if self.comp.active.is_some() {
+            if cover {
                 self.comp_stop();
                 self.comp.suspended = true;
-                return;
             }
-        } else if self.comp.suspended {
+            return;
+        }
+        if self.comp.suspended {
             if cover {
                 return;
             }
             self.comp.suspended = false;
         }
-        if self.comp.active.is_none() {
-            if self.comp.error.is_some() {
-                return; // failed with this config already; don't retry every turn
-            }
-            match Compositor::start(&self.conn, self.screen_num, self.check_win, self.visual, &opts) {
-                Ok(c) => {
-                    eprintln!("mlcde: compositor on ({})", c.renderer);
-                    self.comp.active = Some(c);
-                    self.comp.started_with = Some(opts);
-                    // GL setup (shader compiles) frees a lot of scratch memory:
-                    // hand it back instead of keeping it in the heap.
-                    // SAFETY: plain glibc call.
-                    unsafe { libc::malloc_trim(0) };
-                    self.thumbs_under_compositor(true);
-                }
-                Err(e) => {
-                    self.report_error(format!("{e}; running without a compositor"));
-                    self.comp.error = Some(e);
-                    return;
-                }
-            }
+        if self.comp.error.is_some() {
+            return; // failed with this config already; don't retry every turn
         }
-        let bg = self.cfg.background.unwrap_or(0);
-        if let Some(c) = self.comp.active.as_mut() {
-            c.paint(&self.conn, bg);
+        match Handle::spawn(opts, bg) {
+            Ok(h) => {
+                eprintln!("mlcde: compositor on ({})", h.renderer);
+                self.comp.active = Some(h);
+                self.comp.started_with = Some(key);
+                self.thumbs.external_redirect = true;
+            }
+            Err(e) => {
+                self.report_error(format!("{e}; running without a compositor"));
+                self.comp.error = Some(e);
+            }
         }
     }
 
     pub fn comp_stop(&mut self) {
-        if let Some(c) = self.comp.active.take() {
-            c.stop(&self.conn);
+        if let Some(h) = self.comp.active.take() {
+            h.stop();
             self.comp.started_with = None;
-            self.thumbs_under_compositor(false);
+            self.thumbs.external_redirect = false;
             eprintln!("mlcde: compositor off");
         }
-    }
-
-    /// Lets the compositor see an event (before the WM handles it).
-    pub fn comp_event(&mut self, ev: &Event) {
-        if let Some(c) = self.comp.active.as_mut() {
-            c.handle_event(&self.conn, ev);
-        }
-    }
-
-    /// While compositing, windows are always redirected: the zoom view's
-    /// thumbnails must not redirect/unredirect them on their own.
-    fn thumbs_under_compositor(&mut self, on: bool) {
-        self.thumbs.external_redirect = on;
     }
 
     /// A short description for `de.compositor.info()`.
     pub fn comp_info(&self) -> (bool, Option<String>, u64, Option<String>) {
         match &self.comp.active {
-            Some(c) => (true, Some(c.renderer.clone()), c.frames, None),
+            Some(h) => (true, Some(h.renderer.clone()), h.frames(), None),
             None => (false, None, 0, self.comp.error.clone()),
         }
     }

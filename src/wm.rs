@@ -231,7 +231,6 @@ pub struct Dock {
 
 pub struct Core {
     pub conn: RustConnection,
-    pub screen_num: usize,
     pub root: Window,
     pub depth: u8,
     pub visual: Visualid,
@@ -411,7 +410,6 @@ impl Core {
         let thumbs = crate::thumbs::Thumbs::probe(&conn, &screen);
         let mut core = Core {
             conn,
-            screen_num,
             root,
             depth: screen.root_depth,
             visual: screen.root_visual,
@@ -1650,7 +1648,6 @@ impl Core {
     // Events
 
     pub fn handle_event(&mut self, ev: Event) {
-        self.comp_event(&ev);
         match ev {
             Event::MapRequest(e) => {
                 if let Ok(Ok(a)) = self.conn.get_window_attributes(e.window).map(|c| c.reply())
