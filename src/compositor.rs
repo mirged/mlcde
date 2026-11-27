@@ -927,6 +927,10 @@ impl Core {
                     eprintln!("mlcde: compositor on ({})", c.renderer);
                     self.comp.active = Some(c);
                     self.comp.started_with = Some(opts);
+                    // GL setup (shader compiles) frees a lot of scratch memory:
+                    // hand it back instead of keeping it in the heap.
+                    // SAFETY: plain glibc call.
+                    unsafe { libc::malloc_trim(0) };
                     self.thumbs_under_compositor(true);
                 }
                 Err(e) => {
