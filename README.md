@@ -1,7 +1,7 @@
 # mlcde
 
 A light desktop environment for X11 that you configure and script in Lua. It is
-written in Rust and is a single ~1.6 MB binary that uses about 7 MB of RAM.
+written in Rust and is a single ~2.3 MB binary that uses about 7 MB of RAM.
 
 It includes:
 
@@ -19,6 +19,18 @@ It includes:
   `layout`, `title`, `status`, and the tectonic `radar`:
   `cam (1240, -320) · 3 here / 6 away ↖1 →3 ↓2`) or written in Lua, and can have timers, colors
   and click handlers.
+- **A zoom-out view** (Mod+o, Mod+scroll, pinch): the whole desktop at a
+  glance with live window thumbnails, where you can drag windows around
+  (neighbours make room), resize, multi-select, send windows to districts,
+  close them, and undo. In classic mode it shows every workspace side by side.
+  See [Zoom view](#zoom-view).
+- **Settings** (`mlcde settings`, Mod+Shift+s): sound, mouse & touchpad,
+  monitors (resolution, refresh rate, position, rotation, with a "keep these
+  settings?" revert), keyboard layouts and repeat, appearance with live
+  preview, and screen blanking/locking. Everything is saved to
+  `settings.lua`, re-applied at login and when you plug a monitor or device
+  in, and scriptable through `de.output`, `de.input`, `de.audio`,
+  `de.keyboard` and `de.power`. See [Settings](#settings).
 - **A dmenu-style menu** for the app launcher, window switcher, key-binding
   help, session menu, or any list you build in Lua.
 - **Multi-monitor support** through RandR, xmonad-style (each monitor shows
@@ -78,12 +90,13 @@ config is loaded instead, so you never lose your key bindings. Reload with
 | Mod+1..9 | go to district n (an unset one is saved from the current view) |
 | Mod+Shift+1..9 | save the current view as district n and name it |
 | Mod+Control+1..9 | send the focused window to district n and follow it |
-| Mod+o | satellite map of the whole world (also: click the radar in the bar) |
+| Mod+o / Mod+scroll / Mod+minus, Mod+equal | zoom out to see everything / zoom around the pointer (also: click the radar in the bar) |
 | Mod+s | settle plates (resolve any overlap) |
 | Mod+Shift+p | pin the window to the screen (it stays put while the world pans) |
 | Mod+Shift+space / Mod+f | toggle floating (above the plates, no pushing) / fullscreen |
 | drag or scroll empty desktop | pan (Shift+scroll: sideways); Mod+Shift+drag pans from anywhere |
 | Mod+drag left/right | move/resize; on release the window becomes the anchor and the rest settles |
+| Mod+Shift+s / Mod+Shift+v | settings / quick settings (volume, sound output) |
 | Mod+Shift+e | session menu, including "switch mode" |
 
 ### Default keys, classic mode
@@ -102,8 +115,14 @@ config is loaded instead, so you never lose your key bindings. Reload with
 | Mod+, / Mod+. | focus prev/next monitor; add Shift to send the window there |
 | Mod+Shift+q | close window |
 | Mod+Shift+b | toggle bar |
-| Mod+Shift+e | session menu (reload, quit, lock, suspend, power) |
+| Mod+o / Mod+scroll | exposé: every workspace at a glance (drag windows between them) |
+| Mod+Shift+s / Mod+Shift+v | settings / quick settings |
+| Mod+Shift+e | session menu (reload, settings, quit, lock, suspend, power) |
 | Mod+drag left/right | move/resize (makes the window floating) |
+
+Volume and mute keys work in both modes, and the `volume` bar widget changes
+the volume on scroll, mutes on click, and opens the sound settings on right
+click.
 
 ## Tectonic mode
 
@@ -146,6 +165,89 @@ de.config {
   apart going east) and the windows on screen stay put. Going classic, all
   windows land in workspace 1.
 
+## Zoom view
+
+Mod+o fits everything on screen; Mod+scroll (or Mod+minus / Mod+equal, or a
+touchpad pinch) zooms smoothly around the pointer, and zooming back in to 100%
+lands the camera where you zoomed. Windows show thumbnails taken through
+XComposite (no compositor needed, and it also works for windows far off
+screen); without XComposite they are drawn as wireframes.
+
+| In the view | |
+| --- | --- |
+| scroll | zoom around the pointer |
+| drag a window / its edges | move / resize it; on release the neighbours settle, exactly like Mod+drag |
+| Shift+click, Shift+drag | add to the selection / rubber-band select; dragging a selected window moves the group |
+| click a window | fly in to it and focus it |
+| middle click | close the window |
+| drag empty space | pan |
+| drop a window on a district label | send it there; drag a label to move the district |
+| double-click empty space | save a new district there |
+| arrows / Shift+arrows / Tab | pick a window / move it / next window |
+| Return, x, 1..9 | go there, close it, send it to district n |
+| Mod+z (or u) | undo the last move, resize or send |
+| Esc, q, right click, Mod+o | back to where you were |
+
+In classic mode the view is an exposé: each workspace is a tile showing its
+windows where they are tiled. Drag a window onto another tile to move it
+there, click a tile to switch to it.
+
+```lua
+de.config { zoom = { thumbnails = true, min_scale = 0.05, step = 1.25, animation_ms = 150, refresh_ms = 1000 } }
+de.zoom.toggle()  de.zoom.fit()  de.zoom.set(0.3, {animate=true})  de.zoom.get()  de.zoom.step(-1)
+de.on("zoom", function(scale) ... end)     -- 1.0 when the view closes
+```
+
+## Settings
+
+`mlcde settings [sound|mouse|monitors|keyboard|appearance|power]` (also
+Mod+Shift+s, the session menu, and right-clicking the volume widget) opens a
+small window drawn with mlcde's own renderer. It keeps no logic of its own: it
+reads and changes everything through the `de` API over the IPC socket, so
+whatever it can do, your init.lua can do too.
+
+- **Sound** (PulseAudio or PipeWire through `pactl`): output and input device,
+  volume and mute, per-application volume.
+- **Mouse & touchpad** (libinput properties through XInput2): pointer speed,
+  acceleration profile, natural scrolling, tap to click, disable while typing,
+  left-handed, middle-button emulation.
+- **Monitors** (RandR): drag to arrange, resolution, refresh rate, rotation,
+  primary, on/off. Apply shows "Keep these settings?" and mlcde itself reverts
+  after 15 s if you don't confirm. Layouts are saved per set of connected
+  monitors, so the laptop alone and the laptop at the desk each get their own.
+- **Keyboard**: layouts and variants, the layout switch key, what Caps Lock
+  does, key repeat delay and rate.
+- **Appearance**: font, colors, borders, gaps, bar, tectonic and zoom options,
+  applied live.
+- **Power & screen**: blank and turn off the screen after a while, and lock
+  after a while (mlcde watches idle time and runs the lock command).
+
+Changes are applied at once and written to `~/.config/mlcde/settings.lua`
+(machine-managed; your `init.lua` is never touched). mlcde applies that file
+after init.lua at login, re-applies the monitor layout when a monitor is
+plugged in or out, and the mouse and keyboard settings when an input device
+is added. If a monitor without a saved layout is unplugged, it is switched
+off so no window is left on a screen nobody sees. Set
+`de.settings.enabled = false` in init.lua to ignore the file.
+
+```lua
+de.output.list()   -- { name, connected, enabled, primary, x, y, w, h, rate, rotation, modes = {...} }
+de.output.set{ name = "DP-1", mode = "2560x1440", rate = 240, x = 1920, y = 0, primary = true }
+de.output.apply{ { name = "eDP-1", enabled = false }, { name = "DP-1", enabled = true } }
+de.input.list()    -- { id, name, type = "pointer"|"touchpad"|"keyboard", settings = { speed, tap, ... } }
+de.input.set{ device = "Logitech USB Optical Mouse", speed = 0.3, accel_profile = "flat", natural_scroll = true }
+de.audio.sinks() sources() apps() default(kind) set_default(kind, name)
+         set_volume(kind, target, pct) set_mute(kind, target, on|"toggle") volume() change(d) toggle_mute()
+de.keyboard.get() set{ layouts = "us,ru", options = "grp:alt_shift_toggle,caps:escape", repeat_delay = 250, repeat_rate = 40 }
+de.power.get() set{ blank = 600, off = 900, lock = 900, lock_cmd = "loginctl lock-session" }
+de.settings.set(section, key, value)      -- apply + save: "input" (key = device), "keyboard", "audio",
+                                          -- "appearance", "power" (key = nil)
+de.settings.try_outputs(layout, 15) confirm_outputs() revert_outputs()
+de.settings.open([panel])  de.settings.state([section])  de.settings.apply([section])
+de.on("output", fn(name, "connected"|"disconnected"))  de.on("input_device", fn(name, id, kind))
+de.widgets.volume()  de.quick_settings()  de.get_config()
+```
+
 ### Telemetry
 
 With `telemetry = true` (the default config sets it), mlcde appends events to
@@ -169,12 +271,13 @@ de.config{...}                       -- all options: see `mlcde default-config`
 de.key("Mod+Shift+x", fn, "desc")    de.unkey(spec)    de.keys()
 de.button("Mod+1", "move"|"resize"|fn(client), {root=bool})
 de.on(event, fn)   -- startup manage unmanage focus workspace layout title urgent bar_click monitors
-                   -- camera_move(x, y) geometry_change(client)
+                   -- camera_move(x, y) geometry_change(client) zoom(scale) output(name, state)
+                   -- input_device(name, id, kind)
 de.timer(secs, fn, repeat)  de.every(secs, fn)  de.after(secs, fn)  de.cancel(id)
 de.spawn(cmd)  de.spawn_once(cmd)  de.quit()  de.restart()  de.notify(msg)  de.log(...)
 
 de.focused()  de.clients([ws])  de.client(id)
-de.focus("next"|"prev"|client)  de.swap("next"|"prev")  de.zoom()
+de.focus("next"|"prev"|client)  de.swap("next"|"prev")  de.zoom()   -- classic: swap with master
 -- client fields: id class instance title workspace floating fullscreen urgent focused visible geometry
 --                pinned on_screen world_geometry (tectonic: world x,y of the outer corner, client w,h)
 -- client methods: close kill focus move_to(ws) set_floating toggle_floating set_fullscreen
@@ -195,7 +298,8 @@ de.camera.get() -> x, y   set(x, y, {animate=true})   pan(dx, dy, {animate=true}
 de.bookmark.save(n, [name]) jump(n) get(n) list() clear(n) current()
 de.tectonic.settle([anchor]) focus_dir(dir) center_on([c]) jump_or_save(n) save_bookmark(n)
             send_to_bookmark(n)
-de.overview()  de.toggle_mode()
+de.zoom.toggle() fit() set(scale, {animate=true}) get() step(n) is_open()   -- see Zoom view
+de.toggle_mode()
 
 de.bar.widget{ name=, text=, update=fn, interval=secs, on_click=fn(button) }
 de.bar.set(name, value)  de.bar.update(name)  de.bar.toggle()
@@ -203,8 +307,9 @@ de.bar.set(name, value)  de.bar.update(name)  de.bar.toggle()
 de.menu{ prompt=, items={...}, on_select=fn(text, index), on_cancel=fn, allow_custom=bool }
 de.launcher()  de.window_switcher()  de.keys_help()  de.choose(prompt, {label = fn|cmd})
 de.rule{ match={class=, instance=, title=}, workspace=, floating=, fullscreen=, center=, geometry=, follow=, callback= }
-de.widgets.clock(fmt) cpu() mem() battery(name) command(name, cmd, interval)
-de.util.read(cmd) read_file(path) executables() trim(s) shell_quote(s)
+de.widgets.clock(fmt) cpu() mem() battery(name) volume() command(name, cmd, interval)
+de.util.read(cmd) run(cmd) read_file(path) executables() trim(s) shell_quote(s) serialize(v) idle_ms() exe()
+-- sound, monitors, input devices, keyboard, power, settings: see Settings
 ```
 
 `require` also searches the config directory, so you can split your config
@@ -231,9 +336,14 @@ xsetroot -name "anything"          # shown by the built-in "status" widget
 | `src/world/space.rs`, `anim.rs` | world model: camera, bookmarks, easing (unit tested) |
 | `src/world/tectonic.rs` | collision solver and free-spot placement (pure, unit tested) |
 | `src/world/core.rs` | tectonic mode in the WM: placement, settling, reveal, drags, arrangement, mode switch, persistence |
-| `src/overview.rs` | the satellite map overlay |
+| `src/zoom.rs` | the zoom view: world↔screen transform (unit tested), drawing, drag/resize/select/undo |
+| `src/thumbs.rs` | window thumbnails through XComposite + XRender |
+| `src/outputs.rs` | RandR monitor configuration; the layout planner is pure and unit tested |
+| `src/input.rs` | XInput2: libinput device properties, hotplug and pinch events |
+| `src/settings.rs` | the `mlcde settings` window (a client of the `de` API over IPC) |
 | `src/telemetry.rs` | the CSV flight recorder and `telemetry-report` |
 | `lua/prelude.lua` | the Lua-side standard library (rules, menus, widgets, Lua layouts) |
+| `lua/settings.lua` | `de.audio`, `de.keyboard`, `de.power` and the `de.settings` store |
 | `lua/default.lua` | the default config |
 
 The core never calls Lua while its state is borrowed. Instead, hooks, key

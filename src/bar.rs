@@ -292,7 +292,7 @@ impl Core {
                 self.set_layout((self.workspaces[ws].layout as i32 + d).rem_euclid(n) as usize);
             }
             Some(HitTarget::Radar) if button == 1 => {
-                if let Err(e) = self.toggle_overview() {
+                if let Err(e) = self.zoom_toggle() {
                     self.report_error(e);
                 }
             }

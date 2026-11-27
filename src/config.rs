@@ -73,9 +73,23 @@ pub struct TectonicConfig {
 }
 
 #[derive(Clone, Debug)]
+pub struct ZoomConfig {
+    /// Show window contents (XComposite) instead of wireframes.
+    pub thumbnails: bool,
+    /// How far the mouse wheel zooms out (the "fit everything" view may go further).
+    pub min_scale: f64,
+    /// Zoom factor per wheel notch / key press.
+    pub step: f64,
+    pub animation_ms: u64,
+    /// How often thumbnails are refreshed while the view is open.
+    pub refresh_ms: u64,
+}
+
+#[derive(Clone, Debug)]
 pub struct Config {
     pub mode: Mode,
     pub tectonic: TectonicConfig,
+    pub zoom: ZoomConfig,
     pub telemetry: bool,
     pub telemetry_file: Option<String>,
     pub modkey: u16,
@@ -111,6 +125,7 @@ impl Default for Config {
                 min_height: 200,
                 spawn_push: false,
             },
+            zoom: ZoomConfig { thumbnails: true, min_scale: 0.05, step: 1.25, animation_ms: 150, refresh_ms: 1000 },
             telemetry: false,
             telemetry_file: None,
             modkey: keys::MOD4,
@@ -215,6 +230,7 @@ impl Config {
                     self.mode = m;
                 }
                 "tectonic" => self.apply_tectonic(&table(v).map_err(err)?)?,
+                "zoom" => self.apply_zoom(&table(v).map_err(err)?)?,
                 "telemetry" => self.telemetry = boolean(v).map_err(err)?,
                 "telemetry_file" => self.telemetry_file = Some(string(v).map_err(err)?),
                 "modkey" => {
@@ -319,6 +335,100 @@ impl Config {
             }
         }
         Ok(())
+    }
+
+    fn apply_zoom(&mut self, t: &Table) -> mlua::Result<()> {
+        let z = &mut self.zoom;
+        for pair in t.pairs::<String, Value>() {
+            let (k, v) = pair?;
+            let err = |e: mlua::Error| mlua::Error::runtime(format!("zoom.{k}: {e}"));
+            match k.as_str() {
+                "thumbnails" => z.thumbnails = boolean(v).map_err(err)?,
+                "min_scale" => z.min_scale = num(v).map_err(err)?.clamp(0.005, 0.9),
+                "step" => z.step = num(v).map_err(err)?.clamp(1.01, 4.0),
+                "animation_ms" => z.animation_ms = num(v).map_err(err)?.clamp(0.0, 2000.0) as u64,
+                "refresh_ms" => z.refresh_ms = num(v).map_err(err)?.clamp(100.0, 60000.0) as u64,
+                _ => return Err(mlua::Error::runtime(format!("unknown zoom option '{k}'"))),
+            }
+        }
+        Ok(())
+    }
+
+    /// The current values in the same shape `apply` accepts (`de.get_config()`).
+    pub fn to_lua(&self, lua: &mlua::Lua) -> mlua::Result<Table> {
+        let hex = |c: u32| format!("#{:06x}", c & 0xff_ffff);
+        let t = lua.create_table()?;
+        t.set("mode", self.mode.name())?;
+        let tc = &self.tectonic;
+        let tec = lua.create_table()?;
+        tec.set("gap", tc.gap)?;
+        tec.set("iterations", tc.iterations)?;
+        tec.set("animation_ms", tc.animation_ms)?;
+        tec.set("pan_step", tc.pan_step)?;
+        tec.set("push_radius", tc.push_radius)?;
+        tec.set("min_width", tc.min_width)?;
+        tec.set("min_height", tc.min_height)?;
+        tec.set("spawn", if tc.spawn_push { "push" } else { "free" })?;
+        t.set("tectonic", tec)?;
+        let z = lua.create_table()?;
+        z.set("thumbnails", self.zoom.thumbnails)?;
+        z.set("min_scale", self.zoom.min_scale)?;
+        z.set("step", self.zoom.step)?;
+        z.set("animation_ms", self.zoom.animation_ms)?;
+        z.set("refresh_ms", self.zoom.refresh_ms)?;
+        t.set("zoom", z)?;
+        t.set("telemetry", self.telemetry)?;
+        t.set("border_width", self.border_width)?;
+        t.set("gap_inner", self.gap_inner)?;
+        t.set("gap_outer", self.gap_outer)?;
+        t.set("smart_borders", self.smart_borders)?;
+        t.set("smart_gaps", self.smart_gaps)?;
+        t.set("focus_follows_mouse", self.focus_follows_mouse)?;
+        t.set("click_to_focus", self.click_to_focus)?;
+        t.set("master_ratio", self.master_ratio)?;
+        t.set("master_count", self.master_count)?;
+        t.set("default_layout", self.default_layout.clone())?;
+        t.set("workspaces", self.workspaces.clone())?;
+        t.set("font", self.fonts.clone())?;
+        t.set("font_size", self.font_size)?;
+        match self.background {
+            Some(c) => t.set("background", hex(c))?,
+            None => t.set("background", false)?,
+        }
+        let c = &self.colors;
+        let col = lua.create_table()?;
+        for (k, v) in [
+            ("border_normal", c.border_normal),
+            ("border_focus", c.border_focus),
+            ("border_urgent", c.border_urgent),
+            ("bar_bg", c.bar_bg),
+            ("bar_fg", c.bar_fg),
+            ("accent_bg", c.accent_bg),
+            ("accent_fg", c.accent_fg),
+            ("dim_fg", c.dim_fg),
+            ("urgent_bg", c.urgent_bg),
+            ("urgent_fg", c.urgent_fg),
+            ("menu_bg", c.menu_bg),
+            ("menu_fg", c.menu_fg),
+            ("menu_sel_bg", c.menu_sel_bg),
+            ("menu_sel_fg", c.menu_sel_fg),
+        ] {
+            col.set(k, hex(v))?;
+        }
+        t.set("colors", col)?;
+        let b = &self.bar;
+        let bar = lua.create_table()?;
+        bar.set("enabled", b.enabled)?;
+        bar.set("position", if b.top { "top" } else { "bottom" })?;
+        bar.set("height", b.height)?;
+        bar.set("padding", b.padding)?;
+        bar.set("left", b.left.clone())?;
+        bar.set("center", b.center.clone())?;
+        bar.set("right", b.right.clone())?;
+        bar.set("hide_empty_workspaces", b.hide_empty_workspaces)?;
+        bar.set("separator", b.separator.clone())?;
+        t.set("bar", bar)?;
+        Ok(t)
     }
 
     fn apply_bar(&mut self, t: &Table) -> mlua::Result<()> {

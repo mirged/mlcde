@@ -66,6 +66,7 @@ x11rb::atom_manager! {
 pub enum Arg {
     Client(Window),
     Int(i64),
+    Num(f64),
     Str(String),
     Nil,
 }
@@ -137,6 +138,9 @@ pub struct Client {
     pub slide: Option<Tween>,
     /// Tectonic mode: glued to the glass (screen space, uses `float_geom`).
     pub pinned: bool,
+    /// Classic mode: last outer rect on screen, relative to its monitor
+    /// (where the zoom view draws it while its workspace is hidden).
+    pub shown: Option<Rect>,
 }
 
 pub struct Workspace {
@@ -258,7 +262,14 @@ pub struct Core {
     pub pending_focus: Option<Window>,
     pub drag: Option<Drag>,
     pub menu: Option<crate::menu::Menu>,
-    pub overview: Option<crate::overview::Overview>,
+    pub zoom: Option<crate::zoom::ZoomView>,
+    pub dirty_zoom: bool,
+    pub thumbs: crate::thumbs::Thumbs,
+    /// Zoom scale when a touchpad pinch began.
+    pub pinch: Option<f64>,
+    pub xi: crate::input::Xi,
+    /// RandR output → connected, to notice monitors being plugged in or out.
+    pub output_conn: HashMap<u32, bool>,
     pub world: World,
     pub telemetry: crate::telemetry::Telemetry,
     /// The camera moved because of the user (not a reveal): refocus when it lands.
@@ -375,10 +386,12 @@ impl Core {
         let _ = conn.change_property32(PropMode::REPLACE, root, atoms._NET_SUPPORTED, AtomEnum::ATOM, &supported);
         let _ = conn.delete_property(root, atoms._NET_CLIENT_LIST);
 
-        let _ = conn.randr_select_input(root, randr::NotifyMask::SCREEN_CHANGE);
+        let _ = conn.randr_select_input(root, randr::NotifyMask::SCREEN_CHANGE | randr::NotifyMask::OUTPUT_CHANGE);
+        let xi = crate::input::Xi::init(&conn, root);
 
         let cfg = Config::default();
         let font = Font::load(&cfg.fonts, cfg.font_size)?;
+        let thumbs = crate::thumbs::Thumbs::probe(&conn, &screen);
         let mut core = Core {
             conn,
             root,
@@ -424,7 +437,12 @@ impl Core {
             pending_focus: None,
             drag: None,
             menu: None,
-            overview: None,
+            zoom: None,
+            dirty_zoom: false,
+            thumbs,
+            pinch: None,
+            xi,
+            output_conn: HashMap::new(),
             world: World::new(),
             telemetry: Default::default(),
             pan_user: false,
@@ -453,6 +471,9 @@ impl Core {
             None => self.report_error(format!("unknown default_layout '{}'", self.cfg.default_layout)),
         }
         self.update_monitors();
+        if let Ok(s) = crate::outputs::query(&self.conn, self.root) {
+            self.output_conn = s.outputs.iter().map(|o| (o.id, o.connected)).collect();
+        }
         if let Some(bg) = self.cfg.background {
             let _ =
                 self.conn.change_window_attributes(self.root, &ChangeWindowAttributesAux::new().background_pixel(bg));
@@ -968,6 +989,7 @@ impl Core {
             world: saved_world.unwrap_or_default(),
             slide: None,
             pinned,
+            shown: None,
         };
         let _ = self.conn.change_window_attributes(
             win,
@@ -1027,6 +1049,7 @@ impl Core {
             return;
         }
         let Some(c) = self.clients.remove(&win) else { return };
+        self.zoom_forget(win);
         let ws = &mut self.workspaces[c.ws];
         ws.clients.retain(|&w| w != win);
         ws.history.retain(|&w| w != win);
@@ -1487,7 +1510,19 @@ impl Core {
             self.clients.get_mut(&w).unwrap().geom.x = r.x;
         }
 
-        // Stacking: tiled < bars < floating (focused last) < fullscreen < menu
+        // Remember where visible windows are, for the zoom view's exposé.
+        let visible: Vec<(Window, usize)> =
+            self.clients.values().filter_map(|c| self.ws_monitor(c.ws).map(|m| (c.win, m))).collect();
+        for (w, m) in visible {
+            let mr = self.monitors[m].rect;
+            let c = self.clients.get_mut(&w).unwrap();
+            let b = 2 * c.border as i32;
+            if !c.fullscreen {
+                c.shown = Some(Rect::new(c.geom.x - mr.x, c.geom.y - mr.y, c.geom.w + b, c.geom.h + b));
+            }
+        }
+
+        // Stacking: tiled < bars < floating (focused last) < fullscreen < zoom view < menu
         if let Some(f) = self.focused
             && floats.contains(&f)
         {
@@ -1495,7 +1530,7 @@ impl Core {
             floats.push(f);
         }
         let bars: Vec<Window> = self.monitors.iter().map(|m| m.bar).filter(|&b| b != NONE).collect();
-        let menu = self.menu.as_ref().map(|m| m.win);
+        let menu = self.zoom.as_ref().map(|z| z.win).into_iter().chain(self.menu.as_ref().map(|m| m.win));
         for w in stack.into_iter().chain(bars).chain(floats).chain(fulls).chain(menu) {
             let _ = self.conn.configure_window(w, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
         }
@@ -1532,7 +1567,11 @@ impl Core {
         if self.animating() {
             return Some(Duration::from_millis(8));
         }
-        let mut t = self.timers.iter().map(|t| t.next).min()?;
+        let zoom = self.zoom_deadline();
+        let mut t = match (self.timers.iter().map(|t| t.next).min(), zoom) {
+            (Some(a), Some(b)) => a.min(b),
+            (a, b) => a.or(b)?,
+        };
         if let Some((_, at)) = &self.error {
             t = t.min(*at + Duration::from_secs(8));
         }
@@ -1586,7 +1625,7 @@ impl Core {
                 // the user moving it: those crossings must not steal focus.
                 if self.drag.is_some()
                     || self.menu.is_some()
-                    || self.overview.is_some()
+                    || self.zoom.is_some()
                     || !self.cfg.focus_follows_mouse
                     || self.animating()
                 {
@@ -1606,7 +1645,9 @@ impl Core {
                 }
             }
             Event::MotionNotify(e) => {
-                if self.drag.is_some() {
+                if self.zoom.as_ref().is_some_and(|z| z.win == e.event) {
+                    self.zoom_motion(e.event_x as i32, e.event_y as i32);
+                } else if self.drag.is_some() {
                     self.on_drag_motion(e.root_x as i32, e.root_y as i32);
                 } else if e.event == self.root && self.menu.is_none() {
                     let mi = self.monitor_at(e.root_x as i32, e.root_y as i32);
@@ -1617,7 +1658,11 @@ impl Core {
                 }
             }
             Event::ButtonPress(e) => self.on_button_press(e),
-            Event::ButtonRelease(_) => {
+            Event::ButtonRelease(e) => {
+                if self.zoom.as_ref().is_some_and(|z| z.win == e.event) {
+                    self.zoom_release(e.event_x as i32, e.event_y as i32, e.detail);
+                    return;
+                }
                 if let Some(d) = self.drag.take() {
                     let _ = self.conn.ungrab_pointer(CURRENT_TIME);
                     if self.tectonic() || d.kind == DragKind::Pan {
@@ -1642,8 +1687,8 @@ impl Core {
                     self.menu_key(e.detail, e.state);
                     return;
                 }
-                if self.overview.is_some() {
-                    self.close_overview();
+                if self.zoom.is_some() {
+                    self.zoom_key(e.detail, e.state);
                     return;
                 }
                 let state = keys::clean_state(e.state, self.numlock);
@@ -1657,9 +1702,9 @@ impl Core {
             Event::Expose(e) => {
                 if self.menu.as_ref().is_some_and(|m| m.win == e.window) {
                     self.draw_menu();
-                } else if self.overview.as_ref().is_some_and(|o| o.win == e.window) {
+                } else if self.zoom.as_ref().is_some_and(|o| o.win == e.window) {
                     if e.count == 0 {
-                        self.draw_overview();
+                        self.dirty_zoom = true;
                     }
                 } else if e.count == 0 {
                     self.dirty_bar = true;
@@ -1687,6 +1732,44 @@ impl Core {
                 }
                 self.update_monitors();
                 self.emit("monitors", vec![Arg::Int(self.monitors.len() as i64)]);
+            }
+            Event::RandrNotify(e) if e.sub_code == randr::Notify::OUTPUT_CHANGE => {
+                let oc = e.u.as_oc();
+                let connected = oc.connection == randr::Connection::CONNECTED;
+                let was = self.output_conn.insert(oc.output, connected);
+                if was != Some(connected)
+                    && let Ok(Ok(info)) =
+                        self.conn.randr_get_output_info(oc.output, oc.config_timestamp).map(|c| c.reply())
+                {
+                    let name = String::from_utf8_lossy(&info.name).to_string();
+                    let state = if connected { "connected" } else { "disconnected" };
+                    self.emit("output", vec![Arg::Str(name), Arg::Str(state.into())]);
+                }
+            }
+            Event::XinputHierarchy(e) => {
+                use x11rb::protocol::xinput::HierarchyMask;
+                for i in &e.infos {
+                    if i.flags.contains(HierarchyMask::DEVICE_ENABLED)
+                        && let Some((name, kind)) = self.xi.device_name(&self.conn, i.deviceid)
+                        && !name.contains("XTEST")
+                    {
+                        self.emit(
+                            "input_device",
+                            vec![Arg::Str(name), Arg::Int(i.deviceid as i64), Arg::Str(kind.into())],
+                        );
+                    }
+                }
+            }
+            Event::XinputGesturePinchBegin(e)
+            | Event::XinputGesturePinchUpdate(e)
+            | Event::XinputGesturePinchEnd(e) => {
+                let phase = match e.event_type {
+                    x11rb::protocol::xinput::GESTURE_PINCH_BEGIN_EVENT => 0,
+                    x11rb::protocol::xinput::GESTURE_PINCH_UPDATE_EVENT => 1,
+                    _ => 2,
+                };
+                let f = |v: i32| v as f64 / 65536.0;
+                self.zoom_pinch(phase, f(e.scale), (f(e.root_x) as i32, f(e.root_y) as i32));
             }
             Event::Error(_) => {} // BadWindow etc. from racing with dying clients
             _ => {}
@@ -1759,8 +1842,8 @@ impl Core {
             self.bar_click(mi, e.event_x as i32, e.detail);
             return;
         }
-        if self.overview.as_ref().is_some_and(|o| o.win == e.event) {
-            self.overview_click(e.event_x as i32, e.event_y as i32, e.detail);
+        if self.zoom.as_ref().is_some_and(|o| o.win == e.event) {
+            self.zoom_press(e.event_x as i32, e.event_y as i32, e.detail, u16::from(e.state));
             return;
         }
         let state = keys::clean_state(e.state, self.numlock);
@@ -1953,7 +2036,7 @@ impl Core {
 
     pub fn cleanup(&mut self) {
         self.telemetry.end();
-        self.close_overview();
+        self.close_zoom_now();
         // Bring every client back on-screen so nothing is lost if another WM starts.
         let mut wins: Vec<Window> = self.clients.keys().copied().collect();
         if self.tectonic() {

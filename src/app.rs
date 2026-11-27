@@ -17,6 +17,16 @@ use crate::wm::{Arg, Core, LayoutKind, Signal};
 
 pub const PRELUDE: &str = include_str!("../lua/prelude.lua");
 pub const DEFAULT_CONFIG: &str = include_str!("../lua/default.lua");
+pub const SETTINGS: &str = include_str!("../lua/settings.lua");
+
+fn load_prelude(lua: &Lua, core: &Shared) {
+    if let Err(e) = lua.load(PRELUDE).set_name("@prelude.lua").exec() {
+        report(core, "prelude", e);
+    }
+    if let Err(e) = lua.load(SETTINGS).set_name("@settings.lua").exec() {
+        report(core, "settings", e);
+    }
+}
 
 pub fn config_path(explicit: Option<PathBuf>) -> PathBuf {
     if let Some(p) = explicit {
@@ -34,6 +44,7 @@ fn args_to_lua(lua: &Lua, core: &Shared, args: Vec<Arg>) -> mlua::Result<MultiVa
         out.push(match a {
             Arg::Client(w) => lua_api::client_value(lua, core, w)?,
             Arg::Int(i) => Value::Integer(i),
+            Arg::Num(n) => Value::Number(n),
             Arg::Str(s) => Value::String(lua.create_string(&s)?),
             Arg::Nil => Value::Nil,
         });
@@ -202,14 +213,15 @@ fn settle(lua: &Lua, core: &Shared) -> bool {
     if c.dirty_bar {
         c.draw_bars();
     }
+    if c.dirty_zoom {
+        c.draw_zoom();
+    }
     let _ = c.conn.flush();
     arranged
 }
 
 fn load_config(lua: &Lua, core: &Shared, path: &Path) {
-    if let Err(e) = lua.load(PRELUDE).set_name("@prelude.lua").exec() {
-        report(core, "prelude", e);
-    }
+    load_prelude(lua, core);
     if let Some(dir) = path.parent() {
         let _ = lua
             .load(format!(
@@ -242,9 +254,7 @@ fn load_config(lua: &Lua, core: &Shared, path: &Path) {
                 c.cfg = Default::default();
                 c.error = err;
             }
-            if let Err(e) = lua.load(PRELUDE).set_name("@prelude.lua").exec() {
-                report(core, "prelude", e);
-            }
+            load_prelude(lua, core);
             if let Err(e) = lua.load(DEFAULT_CONFIG).set_name("@default.lua").exec() {
                 report(core, "default config", e);
             }
@@ -303,6 +313,14 @@ pub fn run(config: Option<PathBuf>) -> Result<(), String> {
     load_config(&lua, &core, &path);
 
     core.borrow_mut().start();
+    // Machine-managed settings (settings.lua) go on top of init.lua.
+    let startup: mlua::Result<()> = (|| {
+        let s: Table = lua.globals().get::<Table>("de")?.get("settings")?;
+        s.get::<Function>("_startup")?.call(())
+    })();
+    if let Err(e) = startup {
+        report(&core, "settings", e);
+    }
     if is_restart && let Ok(v) = std::env::var("MLCDE_VIEW") {
         let mut c = core.borrow_mut();
         for (i, ws) in v.split(',').filter_map(|s| s.parse::<usize>().ok()).enumerate() {

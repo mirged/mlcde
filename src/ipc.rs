@@ -67,14 +67,21 @@ impl Drop for Ipc {
     }
 }
 
-/// Client side: send code, print the reply. Returns false if the reply is an error.
-pub fn send(code: &str) -> Result<bool, String> {
+/// Client side: send code, return the reply (which starts with "error: " on failure).
+pub fn request(code: &str) -> Result<String, String> {
     let path = socket_path();
     let mut s = UnixStream::connect(&path).map_err(|e| format!("cannot connect to {}: {e}", path.display()))?;
+    let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
     s.write_all(code.as_bytes()).map_err(|e| e.to_string())?;
     s.shutdown(std::net::Shutdown::Write).map_err(|e| e.to_string())?;
     let mut out = String::new();
     s.read_to_string(&mut out).map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+/// Client side: send code, print the reply. Returns false if the reply is an error.
+pub fn send(code: &str) -> Result<bool, String> {
+    let out = request(code)?;
     if !out.is_empty() {
         println!("{out}");
     }

@@ -198,6 +198,45 @@ impl Canvas {
         (pen - x as f32).ceil() as i32
     }
 
+    /// Fills a rectangle with `color` at opacity `a` (0..=255).
+    pub fn shade(&mut self, x: i32, y: i32, w: i32, h: i32, color: u32, a: u32) {
+        let x0 = x.clamp(0, self.w as i32) as usize;
+        let x1 = (x + w).clamp(0, self.w as i32) as usize;
+        let y0 = y.clamp(0, self.h as i32) as usize;
+        let y1 = (y + h).clamp(0, self.h as i32) as usize;
+        for row in y0..y1 {
+            for p in &mut self.px[row * self.w + x0..row * self.w + x1] {
+                *p = blend(*p, color, a);
+            }
+        }
+    }
+
+    /// Draws a `sw`×`sh` image scaled (nearest neighbour) into the rect at
+    /// (`dx`, `dy`) of size `dw`×`dh`, clipped to the canvas.
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_scaled(&mut self, src: &[u32], sw: usize, sh: usize, dx: i32, dy: i32, dw: i32, dh: i32) {
+        if sw == 0 || sh == 0 || dw <= 0 || dh <= 0 || src.len() < sw * sh {
+            return;
+        }
+        let x0 = dx.clamp(0, self.w as i32);
+        let x1 = (dx + dw).clamp(0, self.w as i32);
+        let y0 = dy.clamp(0, self.h as i32);
+        let y1 = (dy + dh).clamp(0, self.h as i32);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let cols: Vec<usize> =
+            (x0..x1).map(|x| (((x - dx) as i64 * sw as i64 / dw as i64) as usize).min(sw - 1)).collect();
+        for y in y0..y1 {
+            let sy = (((y - dy) as i64 * sh as i64 / dh as i64) as usize).min(sh - 1);
+            let srow = &src[sy * sw..sy * sw + sw];
+            let drow = &mut self.px[y as usize * self.w + x0 as usize..y as usize * self.w + x1 as usize];
+            for (d, &sx) in drow.iter_mut().zip(&cols) {
+                *d = srow[sx];
+            }
+        }
+    }
+
     pub fn outline(&mut self, x: i32, y: i32, w: i32, h: i32, t: i32, color: u32) {
         self.fill(x, y, w, t, color);
         self.fill(x, y + h - t, w, t, color);

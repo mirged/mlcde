@@ -257,16 +257,12 @@ impl Core {
         self.move_camera(x + dx, y + dy, true);
     }
 
-    /// Pans the minimum distance that brings all of `win` into the work
-    /// area of the monitor that shows most of it. `explicit`: the user asked
-    /// for this window (switcher, click, keyboard), which counts for rescues.
-    pub fn reveal(&mut self, win: Window, explicit: bool) -> bool {
-        if !self.tectonic() {
-            return false;
-        }
-        let Some(c) = self.clients.get(&win) else { return false };
+    /// How far the camera (from its target) must pan so all of `win` is in
+    /// the work area of the monitor that shows most of it; (0, 0) if it is.
+    pub fn reveal_delta(&self, win: Window) -> Option<(i32, i32)> {
+        let c = self.clients.get(&win)?;
         if c.pinned || c.fullscreen || c.world.w == 0 {
-            return false;
+            return None;
         }
         let r = self.world_screen_rect(c);
         let a = self.work_area(self.world_monitor(win).unwrap_or(self.mon));
@@ -281,7 +277,17 @@ impl Core {
                 0
             }
         };
-        let (dx, dy) = (fit(r.x, r.w, a.x, a.w), fit(r.y, r.h, a.y, a.h));
+        Some((fit(r.x, r.w, a.x, a.w), fit(r.y, r.h, a.y, a.h)))
+    }
+
+    /// Pans the minimum distance that brings all of `win` into the work
+    /// area of the monitor that shows most of it. `explicit`: the user asked
+    /// for this window (switcher, click, keyboard), which counts for rescues.
+    pub fn reveal(&mut self, win: Window, explicit: bool) -> bool {
+        if !self.tectonic() {
+            return false;
+        }
+        let Some((dx, dy)) = self.reveal_delta(win) else { return false };
         if dx == 0 && dy == 0 {
             return false;
         }
@@ -317,6 +323,9 @@ impl Core {
     }
 
     pub fn animating(&self) -> bool {
+        if self.zoom_animating() {
+            return true;
+        }
         if !self.tectonic() {
             return false;
         }
@@ -327,11 +336,15 @@ impl Core {
     /// Called once per main-loop turn: keeps frames coming while something
     /// glides, and refocuses once the camera has landed.
     pub fn tick_animation(&mut self) {
+        self.zoom_tick();
         if !self.tectonic() {
             return;
         }
         if self.animating() {
             self.dirty_layout = true;
+            if self.zoom.is_some() {
+                self.dirty_zoom = true;
+            }
             return;
         }
         let mut finished = self.world.camera.tween.take().is_some();
@@ -340,6 +353,9 @@ impl Core {
         }
         if finished {
             self.dirty_layout = true;
+            if self.zoom.is_some() {
+                self.dirty_zoom = true;
+            }
         }
         if self.pan_pending && self.drag.is_none() {
             self.pan_pending = false;
@@ -351,7 +367,7 @@ impl Core {
     /// user pan, focus the window under the pointer (if focus follows the
     /// mouse); in any case, don't leave focus on a window that is off-screen.
     fn after_pan(&mut self) {
-        if self.menu.is_some() || self.overview.is_some() {
+        if self.menu.is_some() || self.zoom.is_some() {
             return;
         }
         let user = std::mem::take(&mut self.pan_user);
@@ -465,22 +481,31 @@ impl Core {
                 });
             }
             kind => {
-                let Some(c) = self.clients.get(&d.win) else { return };
-                let changed = if c.pinned { c.float_geom != d.geom } else { c.world != d.geom };
-                if !changed {
-                    return;
-                }
-                self.telemetry.tax(if kind == DragKind::Move { "move" } else { "resize" });
-                self.telemetry.rescue_check(d.win);
-                let solid = Self::is_solid(c);
-                self.save_state(c);
-                self.emit("geometry_change", vec![Arg::Client(d.win)]);
-                self.dirty_layout = true;
-                if solid {
-                    self.settle(&[d.win]);
-                }
+                self.commit_world_edit(d.win, d.geom, kind, true);
             }
         }
+    }
+
+    /// A move or resize the user made (drag, or the zoom view) is done:
+    /// count it, save it, and let the city settle around it (`settle`).
+    /// `before` is the rect the window had when it started. Returns whether
+    /// anything changed.
+    pub fn commit_world_edit(&mut self, win: Window, before: Rect, kind: DragKind, settle: bool) -> bool {
+        let Some(c) = self.clients.get(&win) else { return false };
+        let changed = if c.pinned { c.float_geom != before } else { c.world != before };
+        if !changed {
+            return false;
+        }
+        self.telemetry.tax(if kind == DragKind::Resize { "resize" } else { "move" });
+        self.telemetry.rescue_check(win);
+        let solid = Self::is_solid(c);
+        self.save_state(c);
+        self.emit("geometry_change", vec![Arg::Client(win)]);
+        self.dirty_layout = true;
+        if solid && settle {
+            self.settle(&[win]);
+        }
+        true
     }
 
     pub fn world_configure_request(&mut self, e: &ConfigureRequestEvent) {
@@ -583,7 +608,7 @@ impl Core {
             floats.push(f);
         }
         let bars: Vec<Window> = self.monitors.iter().map(|m| m.bar).filter(|&b| b != NONE).collect();
-        let overlays = self.overview.as_ref().map(|o| o.win).into_iter().chain(self.menu.as_ref().map(|m| m.win));
+        let overlays = self.zoom.as_ref().map(|o| o.win).into_iter().chain(self.menu.as_ref().map(|m| m.win));
         let stack: Vec<Window> =
             solids.into_iter().chain(bars).chain(floats).chain(pinned).chain(fulls).chain(overlays).collect();
         // Restacking every animation frame would be wasted requests.
@@ -633,7 +658,7 @@ impl Core {
         self.telemetry.muted = true;
         self.dirty_grabs = true; // click grabs differ between the modes
         self.last_stack.clear();
-        self.close_overview();
+        self.close_zoom_now();
         if self.tectonic() {
             let cur = self.monitors.get(self.mon).map(|m| m.ws).unwrap_or(0);
             let shown: Vec<(usize, usize)> = self.monitors.iter().enumerate().map(|(i, m)| (m.ws, i)).collect();

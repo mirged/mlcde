@@ -2,15 +2,19 @@ mod app;
 mod bar;
 mod config;
 mod draw;
+mod input;
 mod ipc;
 mod keys;
 mod layout;
 mod lua_api;
 mod menu;
-mod overview;
+mod outputs;
+mod settings;
 mod telemetry;
+mod thumbs;
 mod wm;
 mod world;
+mod zoom;
 
 use std::io::Read;
 use std::path::PathBuf;
@@ -23,6 +27,8 @@ USAGE:
     mlcde msg <lua code>       evaluate Lua in the running instance ('-' reads stdin)
     mlcde default-config       print the built-in default config
     mlcde config-path          print where the config is looked up
+    mlcde settings [PANEL]     open the settings window (sound, mouse, monitors,
+                               keyboard, appearance, power)
     mlcde telemetry-report [FILE]
                                compare classic vs tectonic mode from the telemetry log
 
@@ -75,6 +81,12 @@ fn main() {
                 match telemetry::report(args.next().map(PathBuf::from)) {
                     Ok(r) => print!("{r}"),
                     Err(e) => die(&e),
+                }
+                return;
+            }
+            "settings" => {
+                if let Err(e) = settings::run(args.next()) {
+                    die(&e);
                 }
                 return;
             }

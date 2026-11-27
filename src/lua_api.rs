@@ -395,7 +395,35 @@ fn need_tectonic(c: &Core, what: &str) -> mlua::Result<()> {
 /// `de.camera`, `de.bookmark`, `de.tectonic`, `de.overview`, `de.mode`.
 fn install_world(lua: &Lua, core: &Shared, de: &Table) -> mlua::Result<()> {
     de.set("mode", func(lua, core, |_, c, ()| Ok(c.cfg.mode.name()))?)?;
-    de.set("overview", func(lua, core, |_, c, ()| c.toggle_overview().map_err(rt))?)?;
+    de.set("overview", func(lua, core, |_, c, ()| c.zoom_toggle().map_err(rt))?)?;
+
+    let zoom = lua.create_table()?;
+    zoom.set("get", func(lua, core, |_, c, ()| Ok(c.zoom_scale()))?)?;
+    zoom.set("is_open", func(lua, core, |_, c, ()| Ok(c.zoom.is_some()))?)?;
+    zoom.set(
+        "set",
+        func(lua, core, |_, c, (s, opts): (f64, Option<Table>)| {
+            if s.is_nan() || s <= 0.0 {
+                return Err(rt("zoom.set: scale must be > 0"));
+            }
+            c.zoom_to(crate::zoom::ZoomTo::Scale(s, None), animate_opt(&opts)?).map_err(rt)
+        })?,
+    )?;
+    zoom.set(
+        "fit",
+        func(lua, core, |_, c, opts: Option<Table>| {
+            c.zoom_to(crate::zoom::ZoomTo::Fit, animate_opt(&opts)?).map_err(rt)
+        })?,
+    )?;
+    zoom.set("toggle", func(lua, core, |_, c, ()| c.zoom_toggle().map_err(rt))?)?;
+    zoom.set("step", func(lua, core, |_, c, n: Option<i32>| c.zoom_step(n.unwrap_or(1), None).map_err(rt))?)?;
+    // `de.zoom()` (classic: swap with master) predates the zoom view: keep it callable.
+    let swap: Function = de.get("zoom")?;
+    zoom.set("swap_master", swap.clone())?;
+    let mt = lua.create_table()?;
+    mt.set("__call", lua.create_function(move |_, (_, args): (Value, mlua::MultiValue)| swap.call::<()>(args))?)?;
+    zoom.set_metatable(Some(mt))?;
+    de.set("zoom", zoom)?;
 
     let cam = lua.create_table()?;
     cam.set(
@@ -540,6 +568,163 @@ fn install_world(lua: &Lua, core: &Shared, de: &Table) -> mlua::Result<()> {
     Ok(())
 }
 
+fn output_table(lua: &Lua, o: &crate::outputs::OutputState) -> mlua::Result<Table> {
+    let t = lua.create_table()?;
+    t.set("name", o.name.clone())?;
+    t.set("connected", o.connected)?;
+    t.set("enabled", o.enabled())?;
+    t.set("primary", o.primary)?;
+    t.set("x", o.x)?;
+    t.set("y", o.y)?;
+    if let Some(m) = o.mode_desc() {
+        t.set("w", m.w)?;
+        t.set("h", m.h)?;
+        t.set("rate", (m.rate * 100.0).round() / 100.0)?;
+    }
+    t.set("rotation", crate::outputs::rotation_name(o.rotation))?;
+    t.set("mm_w", o.mm_w)?;
+    t.set("mm_h", o.mm_h)?;
+    let modes = lua.create_table()?;
+    for m in &o.modes {
+        let e = lua.create_table()?;
+        e.set("w", m.w)?;
+        e.set("h", m.h)?;
+        e.set("rate", (m.rate * 100.0).round() / 100.0)?;
+        e.set("preferred", Some(m.id) == o.preferred)?;
+        modes.push(e)?;
+    }
+    t.set("modes", modes)?;
+    Ok(t)
+}
+
+fn parse_want(t: &Table) -> mlua::Result<crate::outputs::Want> {
+    let name: String = t.get("name").map_err(|_| rt("output: 'name' is required"))?;
+    let mut size: Option<(u32, u32)> = match (t.get::<Option<u32>>("w")?, t.get::<Option<u32>>("h")?) {
+        (Some(w), Some(h)) => Some((w, h)),
+        _ => None,
+    };
+    if let Some(m) = t.get::<Option<String>>("mode")? {
+        let (w, h) = m.split_once('x').ok_or_else(|| rt(format!("output.mode: '{m}' (expected WxH)")))?;
+        size = Some((
+            w.trim().parse().map_err(|_| rt("bad mode width"))?,
+            h.trim().parse().map_err(|_| rt("bad mode height"))?,
+        ));
+    }
+    let pos = match (t.get::<Option<i32>>("x")?, t.get::<Option<i32>>("y")?) {
+        (Some(x), Some(y)) => Some((x, y)),
+        (None, None) => None,
+        _ => return Err(rt("output: give both x and y")),
+    };
+    let rotation = match t.get::<Option<String>>("rotation")? {
+        Some(r) => Some(
+            crate::outputs::rotation_from_name(&r)
+                .ok_or_else(|| rt(format!("output.rotation: '{r}' (normal|left|right|inverted)")))?,
+        ),
+        None => None,
+    };
+    Ok(crate::outputs::Want {
+        name,
+        enabled: t.get("enabled")?,
+        size,
+        rate: t.get("rate")?,
+        pos,
+        rotation,
+        primary: t.get("primary")?,
+    })
+}
+
+/// `de.output` (RandR), `de.input` (XInput2), `de.get_config`.
+fn install_system(lua: &Lua, core: &Shared, de: &Table) -> mlua::Result<()> {
+    de.set("get_config", func(lua, core, |lua, c, ()| c.cfg.to_lua(lua))?)?;
+
+    let out = lua.create_table()?;
+    out.set(
+        "list",
+        func(lua, core, |lua, c, ()| {
+            let s = crate::outputs::query(&c.conn, c.root).map_err(rt)?;
+            let t = lua.create_table()?;
+            for o in &s.outputs {
+                t.push(output_table(lua, o)?)?;
+            }
+            Ok(t)
+        })?,
+    )?;
+    fn apply(c: &mut Core, wants: Vec<crate::outputs::Want>) -> mlua::Result<bool> {
+        let s = crate::outputs::query(&c.conn, c.root).map_err(rt)?;
+        let p = crate::outputs::plan(&s, &wants).map_err(rt)?;
+        if p.is_empty() {
+            return Ok(false);
+        }
+        crate::outputs::apply(&c.conn, c.root, &s, &p).map_err(rt)?;
+        c.update_monitors();
+        Ok(true)
+    }
+    out.set(
+        "apply",
+        func(lua, core, |_, c, list: Table| {
+            let wants = list.sequence_values::<Table>().map(|t| parse_want(&t?)).collect::<mlua::Result<Vec<_>>>()?;
+            apply(c, wants)
+        })?,
+    )?;
+    out.set("set", func(lua, core, |_, c, t: Table| apply(c, vec![parse_want(&t)?]))?)?;
+    de.set("output", out)?;
+
+    let inp = lua.create_table()?;
+    inp.set(
+        "list",
+        func(lua, core, |lua, c, ()| {
+            let t = lua.create_table()?;
+            for d in c.xi.list(&c.conn) {
+                let e = lua.create_table()?;
+                e.set("id", d.id)?;
+                e.set("name", d.name)?;
+                e.set("type", d.kind)?;
+                e.set("enabled", d.enabled)?;
+                let s = lua.create_table()?;
+                for (k, v) in d.settings {
+                    match v {
+                        crate::input::Val::Bool(b) => s.set(k, b)?,
+                        crate::input::Val::Num(n) => s.set(k, (n * 1000.0).round() / 1000.0)?,
+                        crate::input::Val::Str(x) => s.set(k, x)?,
+                    }
+                }
+                e.set("settings", s)?;
+                t.push(e)?;
+            }
+            Ok(t)
+        })?,
+    )?;
+    inp.set(
+        "set",
+        func(lua, core, |_, c, t: Table| {
+            let device: Value = t.get("device")?;
+            let device = match device {
+                Value::String(s) => s.to_str()?.to_string(),
+                Value::Integer(i) => i.to_string(),
+                _ => return Err(rt("input.set: 'device' (name or id) is required")),
+            };
+            let mut n = 0;
+            for pair in t.pairs::<String, Value>() {
+                let (k, v) = pair?;
+                if k == "device" {
+                    continue;
+                }
+                let v = match v {
+                    Value::Boolean(b) => crate::input::Val::Bool(b),
+                    Value::Integer(i) => crate::input::Val::Num(i as f64),
+                    Value::Number(x) => crate::input::Val::Num(x),
+                    Value::String(s) => crate::input::Val::Str(s.to_str()?.to_string()),
+                    o => return Err(rt(format!("input.{k}: unexpected {}", o.type_name()))),
+                };
+                n += c.xi.set(&c.conn, &device, &k, &v).map_err(rt)?;
+            }
+            Ok(n)
+        })?,
+    )?;
+    de.set("input", inp)?;
+    Ok(())
+}
+
 pub fn install(lua: &Lua, core: &Shared, is_restart: bool) -> mlua::Result<()> {
     let de = lua.create_table()?;
     de.set("version", env!("CARGO_PKG_VERSION"))?;
@@ -658,6 +843,9 @@ pub fn install(lua: &Lua, core: &Shared, is_restart: bool) -> mlua::Result<()> {
                 "monitors",
                 "camera_move",
                 "geometry_change",
+                "zoom",
+                "output",
+                "input_device",
             ];
             if !KNOWN.contains(&name.as_str()) {
                 return Err(rt(format!("unknown event '{name}' (known: {})", KNOWN.join(", "))));
@@ -1012,9 +1200,27 @@ pub fn install(lua: &Lua, core: &Shared, is_restart: bool) -> mlua::Result<()> {
 
     install_world(lua, core, &de)?;
 
+    install_system(lua, core, &de)?;
+
     // --- util
     let util = lua.create_table()?;
     util.set("executables", lua.create_function(|_, ()| Ok(executables()))?)?;
+    util.set(
+        "exe",
+        lua.create_function(|_, ()| {
+            Ok(std::env::current_exe().ok().map(|p| {
+                let s = p.to_string_lossy().to_string();
+                s.strip_suffix(" (deleted)").map(str::to_string).unwrap_or(s)
+            }))
+        })?,
+    )?;
+    util.set(
+        "idle_ms",
+        func(lua, core, |_, c, ()| {
+            use x11rb::protocol::screensaver::ConnectionExt as _;
+            Ok(c.conn.screensaver_query_info(c.root).ok().and_then(|ck| ck.reply().ok()).map(|r| r.ms_since_user_input))
+        })?,
+    )?;
     de.set("util", util)?;
 
     lua.globals().set("de", de)?;

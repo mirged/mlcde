@@ -63,7 +63,7 @@ de.config {
     padding = 8,
     left = tectonic and { "radar" } or { "workspaces", "layout" },  -- radar: camera + where windows are
     center = { "title" },
-    right = { "status", "cpu", "mem", "battery", "clock" },
+    right = { "status", "volume", "cpu", "mem", "battery", "clock" },
     separator = "",
     hide_empty_workspaces = false,
   },
@@ -75,6 +75,8 @@ de.bar.widget(de.widgets.clock("%a %d %b  %H:%M"))
 de.bar.widget(de.widgets.cpu())
 de.bar.widget(de.widgets.mem())
 de.bar.widget(de.widgets.battery("BAT0"))
+-- volume: scroll to change, click to mute, right click: sound settings, middle click: quick settings
+de.bar.widget(de.widgets.volume())
 
 ------------------------------------------------------------------------
 -- Keys. "Mod" is the modkey above.
@@ -88,6 +90,15 @@ key("Mod+Shift+q",       function() local c = de.focused(); if c then c:close() 
 key("Mod+Shift+space",   function() local c = de.focused(); if c then c:toggle_floating() end end, "toggle floating")
 key("Mod+f",             function() local c = de.focused(); if c then c:toggle_fullscreen() end end, "toggle fullscreen")
 key("Mod+Shift+b",       function() de.bar.toggle() end, "toggle bar")
+-- Settings: sound, mouse & touchpad, monitors, keyboard, appearance, power
+-- (saved to ~/.config/mlcde/settings.lua, applied at every login).
+key("Mod+Shift+s",       function() de.settings.open() end, "settings")
+key("Mod+Shift+v",       function() de.quick_settings() end, "quick settings (volume, output)")
+-- Zoom view: the whole desktop at a glance (classic: all workspaces). Drag
+-- windows around in it, Shift+click to select several, Esc to go back.
+key("Mod+o",             function() de.zoom.toggle() end, "zoom out to see everything")
+key("Mod+minus",         function() de.zoom.step(-1) end, "zoom out")
+key("Mod+equal",         function() de.zoom.step(1) end, "zoom in")
 
 if tectonic then
   -- The desk: pan the camera, move/resize windows (neighbours make room).
@@ -110,7 +121,6 @@ if tectonic then
   key("Mod+Control+k",   with(function(c) c:resize_by(0, -step) end), "shorter")
   key("Mod+Control+j",   with(function(c) c:resize_by(0, step) end), "taller")
   key("Mod+space",       function() de.tectonic.center_on() end, "centre camera on window")
-  key("Mod+o",           function() de.overview() end, "satellite map")
   key("Mod+s",           function() de.tectonic.settle() end, "settle plates")
   key("Mod+Shift+p",     with(function(c) c:toggle_pinned() end), "pin window to the screen")
   -- Districts replace workspaces: Mod+n jumps (or saves an unset one),
@@ -155,6 +165,7 @@ key("Mod+Shift+r",       function() de.restart() end, "reload config (restart in
 key("Mod+Shift+e",       function()
   de.choose("session", {
     ["reload"] = de.restart,
+    ["settings"] = function() de.settings.open() end,
     ["switch mode (now " .. de.mode() .. ")"] = de.toggle_mode,
     ["quit mlcde"] = de.quit,
     ["lock"] = "loginctl lock-session",
@@ -165,10 +176,12 @@ key("Mod+Shift+e",       function()
 end, "session menu")
 
 
--- Media keys (ignored if the tools are not installed)
-key("XF86AudioRaiseVolume",  function() de.spawn("wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+") end)
-key("XF86AudioLowerVolume",  function() de.spawn("wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-") end)
-key("XF86AudioMute",         function() de.spawn("wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle") end)
+-- Media keys (the sound ones go through de.audio, like the volume widget and settings)
+local function audio(f) return function() if de.audio.available() then pcall(f) end end end
+key("XF86AudioRaiseVolume",  audio(function() de.audio.change(5) end))
+key("XF86AudioLowerVolume",  audio(function() de.audio.change(-5) end))
+key("XF86AudioMute",         audio(de.audio.toggle_mute))
+key("XF86AudioMicMute",      audio(function() de.audio.set_mute("source", nil, "toggle") end))
 key("XF86MonBrightnessUp",   function() de.spawn("brightnessctl set +10%") end)
 key("XF86MonBrightnessDown", function() de.spawn("brightnessctl set 10%-") end)
 
@@ -179,6 +192,11 @@ de.button("Mod+1", "move")
 de.button("Mod+3", "resize")
 if tectonic then de.button("Mod+Shift+1", "pan") end
 de.button("Mod+2", function(c) if c then c:toggle_floating() end end)
+-- Mod+scroll zooms around the pointer, over windows and over the desktop.
+for _, root in ipairs { false, true } do
+  de.button("Mod+4", function() de.zoom.step(1) end, { root = root })
+  de.button("Mod+5", function() de.zoom.step(-1) end, { root = root })
+end
 
 ------------------------------------------------------------------------
 -- Rules (match values are Lua patterns)
