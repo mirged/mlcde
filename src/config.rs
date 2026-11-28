@@ -263,6 +263,7 @@ impl Config {
                 "zoom" => self.apply_zoom(&table(v).map_err(err)?)?,
                 "screenshot" => self.apply_screenshot(&table(v).map_err(err)?)?,
                 "compositor" => self.apply_compositor(&table(v).map_err(err)?)?,
+                "log" => apply_log(&table(v).map_err(err)?)?,
                 "telemetry" => self.telemetry = boolean(v).map_err(err)?,
                 "telemetry_file" => self.telemetry_file = Some(string(v).map_err(err)?),
                 "modkey" => {
@@ -570,6 +571,35 @@ fn table(v: Value) -> mlua::Result<Table> {
         Value::Table(t) => Ok(t),
         o => Err(mlua::Error::runtime(format!("expected table, got {}", o.type_name()))),
     }
+}
+
+/// `log = { level = "info", stderr = "warn", targets = { compositor = "debug" } }`
+/// (issue #43). Applied to the global logger right away; `MLCDE_LOG` set at
+/// startup is overridden only for the keys given here.
+fn apply_log(t: &Table) -> mlua::Result<()> {
+    use crate::log::{Level, set_level, set_stderr_level};
+    let lvl = |k: &str, v: Value| -> mlua::Result<Level> {
+        let s = string(v).map_err(|e| mlua::Error::runtime(format!("log.{k}: {e}")))?;
+        Level::parse(&s).ok_or_else(|| {
+            mlua::Error::runtime(format!("log.{k}: unknown level '{s}' (error, warn, info, debug, trace, off)"))
+        })
+    };
+    for pair in t.pairs::<String, Value>() {
+        let (k, v) = pair?;
+        match k.as_str() {
+            "level" => set_level(None, lvl(&k, v)?),
+            "stderr" => set_stderr_level(lvl(&k, v)?),
+            "targets" => {
+                let Value::Table(tt) = v else { return Err(mlua::Error::runtime("log.targets: expected a table")) };
+                for p in tt.pairs::<String, Value>() {
+                    let (target, v) = p?;
+                    set_level(Some(&target), lvl(&format!("targets.{target}"), v)?);
+                }
+            }
+            _ => return Err(mlua::Error::runtime(format!("unknown log option '{k}'"))),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

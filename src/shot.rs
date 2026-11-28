@@ -1,20 +1,29 @@
 //! Screenshots: whole screen, one monitor, the focused window, or an
 //! interactively picked region/window. Saved as PNG and/or put on the clipboard.
 //!
-//! The region picker freezes the screen: it grabs the root image once, shows it
-//! dimmed in an override-redirect window, and copies the bright original into
-//! the selection. All of that is server-side (two pixmaps + CopyArea), so
-//! dragging costs no image uploads. The crop is taken from the frozen image, so
-//! what you saw when you pressed the key is what you get.
+//! The region picker freezes the screen: it copies the root into a pixmap,
+//! shows a dimmed copy in an override-redirect window, and copies the bright
+//! original into the selection. All of that stays in the X server (CopyArea
+//! and one RENDER fill, issue #29): opening the picker moves no pixels through
+//! mlcde, which matters when the screen lives in VRAM and a game keeps the GPU
+//! busy. Only the chosen rectangle is read back, from the frozen copy, so what
+//! you saw when you pressed the key is what you get.
+//!
+//! PNG encoding and file writing run on a worker thread (issue #28); the
+//! result comes back through [`Jobs`] and finishes on the main loop (clipboard,
+//! notice, `screenshot` hook).
 //!
 //! The clipboard is served by the WM itself (it outlives any helper process),
 //! as `image/png`, with INCR transfers for images larger than one request.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use x11rb::connection::{Connection, RequestConnection as _};
+use x11rb::protocol::render::{self, ConnectionExt as _, PictOp};
 use x11rb::protocol::xproto::*;
 use x11rb::wrapper::ConnectionExt as _;
 use x11rb::{CURRENT_TIME, NONE};
@@ -61,19 +70,6 @@ pub struct Image {
     pub w: usize,
     pub h: usize,
     pub px: Vec<u32>,
-}
-
-impl Image {
-    /// The part of the image inside `r` (clamped to the image).
-    pub fn crop(&self, r: Rect) -> Option<Image> {
-        let r = clamp(r, Rect::new(0, 0, self.w as i32, self.h as i32))?;
-        let mut px = Vec::with_capacity((r.w * r.h) as usize);
-        for y in r.y..r.y + r.h {
-            let row = y as usize * self.w;
-            px.extend_from_slice(&self.px[row + r.x as usize..row + (r.x + r.w) as usize]);
-        }
-        Some(Image { w: r.w as usize, h: r.h as usize, px })
-    }
 }
 
 /// The rectangle spanned by two corners (both inclusive).
@@ -174,21 +170,96 @@ pub fn default_dir(configured: Option<&str>) -> PathBuf {
     }
 }
 
-/// A path in `dir` that doesn't exist yet.
-fn unique(dir: &Path, name: &str) -> PathBuf {
+/// A path in `dir` that doesn't exist yet and isn't being written.
+fn unique(dir: &Path, name: &str, pending: &HashSet<PathBuf>) -> PathBuf {
+    let free = |p: &PathBuf| !p.exists() && !pending.contains(p);
     let p = dir.join(name);
-    if !p.exists() {
+    if free(&p) {
         return p;
     }
     let stem = name.trim_end_matches(".png");
-    (2..).map(|i| dir.join(format!("{stem}-{i}.png"))).find(|p| !p.exists()).unwrap()
+    (2..).map(|i| dir.join(format!("{stem}-{i}.png"))).find(free).unwrap()
+}
+
+/// Writes `data` to `path` atomically (temp file in the same dir + rename), so
+/// a reader polling for the file never sees it half-written.
+fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{name}.part"));
+    std::fs::write(&tmp, data)?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+/// A finished background encode.
+struct Done {
+    path: Option<PathBuf>,
+    clipboard: bool,
+    w: usize,
+    h: usize,
+    result: Result<Vec<u8>, String>,
+}
+
+/// Screenshots being encoded/saved on worker threads.
+pub struct Jobs {
+    tx: mpsc::Sender<Done>,
+    rx: mpsc::Receiver<Done>,
+    /// Read end of a pipe the workers write a byte to when they finish; the
+    /// main loop polls it.
+    wake_rd: RawFd,
+    wake_wr: RawFd,
+    /// Paths reserved by running jobs (so two quick shots get different names).
+    pending: HashSet<PathBuf>,
+}
+
+impl Default for Jobs {
+    fn default() -> Jobs {
+        let (tx, rx) = mpsc::channel();
+        let mut fds = [-1; 2];
+        // SAFETY: fds has room for two descriptors.
+        unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
+        Jobs { tx, rx, wake_rd: fds[0], wake_wr: fds[1], pending: HashSet::new() }
+    }
+}
+
+impl Jobs {
+    /// The fd the main loop should poll for finished jobs (-1: none).
+    pub fn fd(&self) -> RawFd {
+        self.wake_rd
+    }
+
+    fn spawn(&mut self, img: Image, path: Option<PathBuf>, clipboard: bool) {
+        if let Some(p) = &path {
+            self.pending.insert(p.clone());
+        }
+        let (tx, wake) = (self.tx.clone(), self.wake_wr);
+        let (w, h) = (img.w, img.h);
+        let run = move || {
+            let result = encode_png(&img).and_then(|png| {
+                if let Some(p) = &path {
+                    write_atomic(p, &png).map_err(|e| format!("{}: {e}", p.display()))?;
+                }
+                Ok(png)
+            });
+            let _ = tx.send(Done { path, clipboard, w, h, result });
+            // SAFETY: one byte to our own pipe (non-blocking; a full pipe
+            // already means the main loop will wake).
+            unsafe { libc::write(wake, [1u8].as_ptr() as *const libc::c_void, 1) };
+        };
+        if let Err(e) = std::thread::Builder::new().name("mlcde-shot".into()).spawn(run) {
+            // can't happen in practice; report through the same path
+            let _ = self.tx.send(Done { path: None, clipboard: false, w, h, result: Err(e.to_string()) });
+            // SAFETY: as above.
+            unsafe { libc::write(self.wake_wr, [1u8].as_ptr() as *const libc::c_void, 1) };
+        }
+    }
 }
 
 /// The interactive picker while it is open.
 pub struct Picker {
     pub win: Window,
     opts: Opts,
-    snap: Image,
     bright: Pixmap,
     dim: Pixmap,
     gc: Gcontext,
@@ -199,7 +270,15 @@ pub struct Picker {
     cur: (i32, i32),
     /// Everything drawn last frame, so it can be cleared back to the dim image.
     drawn: Option<Rect>,
+    /// Still trying to grab the keyboard and pointer (a key binding or a game
+    /// may hold them for a moment) until this deadline; None once grabbed.
+    grab_until: Option<Instant>,
 }
+
+/// How long the picker keeps retrying its grabs before giving up.
+const GRAB_WAIT: Duration = Duration::from_millis(500);
+/// Retry interval while waiting for the grabs (driven by the main loop timer).
+pub const GRAB_RETRY: Duration = Duration::from_millis(10);
 
 /// One clipboard transfer too big for a single property write.
 struct Incr {
@@ -272,9 +351,14 @@ impl Core {
 
     /// Reads `r` (root coordinates, already clamped) from the root window.
     fn grab_root(&self, r: Rect) -> Result<Image, String> {
+        self.grab(self.root, r)
+    }
+
+    /// Reads `r` from a window or a root-sized pixmap.
+    fn grab(&self, d: Drawable, r: Rect) -> Result<Image, String> {
         let img = self
             .conn
-            .get_image(ImageFormat::Z_PIXMAP, self.root, r.x as i16, r.y as i16, r.w as u16, r.h as u16, !0)
+            .get_image(ImageFormat::Z_PIXMAP, d, r.x as i16, r.y as i16, r.w as u16, r.h as u16, !0)
             .map_err(|e| e.to_string())?
             .reply()
             .map_err(|e| format!("GetImage failed: {e}"))?;
@@ -287,10 +371,10 @@ impl Core {
         Ok(Image { w, h, px })
     }
 
-    /// Saves and/or copies a finished capture; returns where it was saved (or
-    /// "clipboard").
+    /// Saves and/or copies a finished capture. Encoding and writing happen on
+    /// a worker thread; returns at once with where it will be saved (or
+    /// "clipboard"). The `screenshot` hook fires once the file is written.
     fn deliver(&mut self, img: Image, opts: &Opts) -> Result<String, String> {
-        let png = encode_png(&img)?;
         let mut path = None;
         if opts.save {
             let p = match &opts.file {
@@ -298,32 +382,51 @@ impl Core {
                 None => {
                     let dir = default_dir(self.cfg.screenshot.dir.as_deref());
                     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-                    unique(&dir, &file_name(&local_now()))
+                    unique(&dir, &file_name(&local_now()), &self.shots.pending)
                 }
             };
-            std::fs::write(&p, &png).map_err(|e| format!("{}: {e}", p.display()))?;
-            path = Some(p.to_string_lossy().into_owned());
+            path = Some(p);
         }
-        if opts.clipboard {
-            self.clip_set(png);
-        }
-        let what = path.clone().unwrap_or_else(|| "clipboard".into());
-        let msg = match (&path, opts.clipboard) {
-            (Some(p), true) => format!("Screenshot saved to {p} and copied"),
-            (Some(p), false) => format!("Screenshot saved to {p}"),
-            (None, _) => format!("Screenshot copied ({}×{})", img.w, img.h),
-        };
-        self.notice(msg);
-        self.emit("screenshot", vec![Arg::Str(what.clone()), Arg::Int(img.w as i64), Arg::Int(img.h as i64)]);
+        let what = path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "clipboard".into());
+        self.shots.spawn(img, path, opts.clipboard);
         Ok(what)
+    }
+
+    /// Finishes background screenshots (called when [`Jobs::fd`] is readable).
+    pub fn shots_finish(&mut self) {
+        let mut buf = [0u8; 64];
+        // SAFETY: draining our own non-blocking pipe.
+        while unsafe { libc::read(self.shots.wake_rd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) } > 0 {}
+        while let Ok(d) = self.shots.rx.try_recv() {
+            if let Some(p) = &d.path {
+                self.shots.pending.remove(p);
+            }
+            let png = match d.result {
+                Ok(png) => png,
+                Err(e) => {
+                    self.report_error(format!("screenshot: {e}"));
+                    continue;
+                }
+            };
+            let path = d.path.map(|p| p.to_string_lossy().into_owned());
+            if d.clipboard {
+                self.clip_set(png);
+            }
+            let what = path.clone().unwrap_or_else(|| "clipboard".into());
+            let msg = match (&path, d.clipboard) {
+                (Some(p), true) => format!("Screenshot saved to {p} and copied"),
+                (Some(p), false) => format!("Screenshot saved to {p}"),
+                (None, _) => format!("Screenshot copied ({}×{})", d.w, d.h),
+            };
+            self.notice(msg);
+            self.emit("screenshot", vec![Arg::Str(what), Arg::Int(d.w as i64), Arg::Int(d.h as i64)]);
+        }
     }
 
     // ------------------------------------------------------------------
     // Region picker
 
     fn open_picker(&mut self, opts: Opts) -> Result<(), String> {
-        let root = Rect::new(0, 0, self.screen_w, self.screen_h);
-        let snap = self.grab_root(root)?;
         let targets = self.pick_targets();
         let (sw, sh) = (self.screen_w as u16, self.screen_h as u16);
         let id = || self.conn.generate_id().map_err(|e| e.to_string());
@@ -331,18 +434,21 @@ impl Core {
         let _ = self.conn.create_pixmap(self.depth, bright, self.root, sw, sh);
         let _ = self.conn.create_pixmap(self.depth, dim, self.root, sw, sh);
         let color = self.cfg.colors.accent_bg | 0xff00_0000;
+        // IncludeInferiors: copying from the root takes every window's pixels,
+        // like GetImage on the root does.
         let _ = self.conn.create_gc(
             gc,
             self.root,
-            &CreateGCAux::new().graphics_exposures(0).foreground(color).line_width(2),
+            &CreateGCAux::new()
+                .graphics_exposures(0)
+                .foreground(color)
+                .line_width(2)
+                .subwindow_mode(SubwindowMode::INCLUDE_INFERIORS),
         );
-        let mut cv = Canvas { w: snap.w, h: snap.h, px: snap.px.clone() };
-        cv.put(&self.conn, bright, gc, self.depth);
-        for p in cv.px.iter_mut() {
-            *p = (*p >> 1) & 0x7f7f7f;
-        }
-        cv.put(&self.conn, dim, gc, self.depth);
-        drop(cv);
+        // freeze: root -> bright -> dim, then darken dim by half, all server-side
+        let _ = self.conn.copy_area(self.root, bright, gc, 0, 0, 0, 0, sw, sh);
+        let _ = self.conn.copy_area(bright, dim, gc, 0, 0, 0, 0, sw, sh);
+        self.darken(dim, sw, sh);
         // crosshair cursor (glyph 34 of the core cursor font)
         let _ = self.conn.open_font(font, b"cursor");
         let _ = self.conn.create_glyph_cursor(cursor, font, font, 34, 35, 0, 0, 0, 0xffff, 0xffff, 0xffff);
@@ -364,39 +470,88 @@ impl Core {
         );
         let _ = self.conn.map_window(win);
         let _ = self.conn.configure_window(win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
-        // A key binding may still hold the keyboard for a moment: retry briefly.
-        let mut grabbed = false;
-        for _ in 0..100 {
-            let k = self.conn.grab_keyboard(true, win, CURRENT_TIME, GrabMode::ASYNC, GrabMode::ASYNC);
-            let p = self.conn.grab_pointer(
-                false,
-                win,
-                EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION,
-                GrabMode::ASYNC,
-                GrabMode::ASYNC,
-                NONE,
-                cursor,
-                CURRENT_TIME,
-            );
-            let ok = |r: Option<GrabStatus>| r == Some(GrabStatus::SUCCESS);
-            let ks = k.ok().and_then(|c| c.reply().ok()).map(|r| r.status);
-            let ps = p.ok().and_then(|c| c.reply().ok()).map(|r| r.status);
-            if ok(ks) && ok(ps) {
-                grabbed = true;
-                break;
-            }
-            let _ = self.conn.ungrab_keyboard(CURRENT_TIME);
-            let _ = self.conn.ungrab_pointer(CURRENT_TIME);
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
         let cur = self.pointer();
-        self.picker = Some(Picker { win, opts, snap, bright, dim, gc, cursor, targets, start: None, cur, drawn: None });
-        if !grabbed {
-            self.close_picker();
-            return Err("couldn't grab the keyboard and pointer".into());
-        }
+        self.picker = Some(Picker {
+            win,
+            opts,
+            bright,
+            dim,
+            gc,
+            cursor,
+            targets,
+            start: None,
+            cur,
+            drawn: None,
+            grab_until: Some(Instant::now() + GRAB_WAIT),
+        });
+        // A key binding (or a game) may hold the keyboard/pointer for a moment:
+        // if the first try fails, the main loop retries every GRAB_RETRY
+        // without blocking (see `picker_retry_grab`).
+        self.picker_try_grab();
         self.draw_picker();
         Ok(())
+    }
+
+    /// Darkens a root-sized pixmap by half (RENDER, server-side). Without
+    /// RENDER the picker just isn't dimmed.
+    fn darken(&self, pix: Pixmap, w: u16, h: u16) {
+        let Some(fmt) = self.thumbs.root_picture_format() else { return };
+        let Ok(pic) = self.conn.generate_id() else { return };
+        let _ = self.conn.render_create_picture(pic, pix, fmt, &Default::default());
+        let half_black = render::Color { red: 0, green: 0, blue: 0, alpha: 0x8000 };
+        let _ = self.conn.render_fill_rectangles(
+            PictOp::OVER,
+            pic,
+            half_black,
+            &[Rectangle { x: 0, y: 0, width: w, height: h }],
+        );
+        let _ = self.conn.render_free_picture(pic);
+    }
+
+    /// One attempt at the picker's keyboard + pointer grabs.
+    fn picker_try_grab(&mut self) -> bool {
+        let Some(p) = self.picker.as_ref() else { return false };
+        let (win, cursor) = (p.win, p.cursor);
+        let k = self.conn.grab_keyboard(true, win, CURRENT_TIME, GrabMode::ASYNC, GrabMode::ASYNC);
+        let pg = self.conn.grab_pointer(
+            false,
+            win,
+            EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION,
+            GrabMode::ASYNC,
+            GrabMode::ASYNC,
+            NONE,
+            cursor,
+            CURRENT_TIME,
+        );
+        let ok = |r: Option<GrabStatus>| r == Some(GrabStatus::SUCCESS);
+        let ks = k.ok().and_then(|c| c.reply().ok()).map(|r| r.status);
+        let ps = pg.ok().and_then(|c| c.reply().ok()).map(|r| r.status);
+        if ok(ks) && ok(ps) {
+            if let Some(p) = self.picker.as_mut() {
+                p.grab_until = None;
+            }
+            return true;
+        }
+        let _ = self.conn.ungrab_keyboard(CURRENT_TIME);
+        let _ = self.conn.ungrab_pointer(CURRENT_TIME);
+        false
+    }
+
+    /// When the picker next wants a grab retry (for the main loop's timeout).
+    pub fn picker_grab_deadline(&self) -> Option<Instant> {
+        self.picker.as_ref()?.grab_until.map(|_| Instant::now() + GRAB_RETRY)
+    }
+
+    /// Called from the timers: retries the grabs, gives up after GRAB_WAIT.
+    pub fn picker_retry_grab(&mut self) {
+        let Some(until) = self.picker.as_ref().and_then(|p| p.grab_until) else { return };
+        if self.picker_try_grab() {
+            return;
+        }
+        if Instant::now() >= until {
+            self.close_picker();
+            self.report_error("screenshot: couldn't grab the keyboard and pointer (another program holds them)");
+        }
     }
 
     /// Visible managed windows and bars, topmost first, for click-to-pick.
@@ -533,7 +688,14 @@ impl Core {
     }
 
     fn finish_picker(&mut self, r: Rect) {
-        let img = self.picker.as_ref().and_then(|p| p.snap.crop(r));
+        let root = Rect::new(0, 0, self.screen_w, self.screen_h);
+        // read back just the selection, from the frozen copy
+        let img = match (self.picker.as_ref(), clamp(r, root)) {
+            (Some(p), Some(r)) => {
+                self.grab(p.bright, r).map_err(|e| self.report_error(format!("screenshot: {e}"))).ok()
+            }
+            _ => None,
+        };
         let opts = self.picker.as_ref().map(|p| p.opts.clone());
         self.close_picker();
         let (Some(img), Some(opts)) = (img, opts) else { return };
@@ -691,14 +853,6 @@ mod tests {
         assert_eq!(clamp(Rect::new(-10, -10, 30, 30), b), Some(Rect::new(0, 0, 20, 20)));
         assert_eq!(clamp(Rect::new(90, 40, 30, 30), b), Some(Rect::new(90, 40, 10, 10)));
         assert_eq!(clamp(Rect::new(200, 0, 10, 10), b), None);
-    }
-
-    #[test]
-    fn crop_takes_rows() {
-        let img = Image { w: 4, h: 3, px: (0..12).collect() };
-        let c = img.crop(Rect::new(1, 1, 2, 2)).unwrap();
-        assert_eq!((c.w, c.h, c.px), (2, 2, vec![5, 6, 9, 10]));
-        assert!(img.crop(Rect::new(10, 10, 2, 2)).is_none());
     }
 
     #[test]

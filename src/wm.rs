@@ -278,6 +278,8 @@ pub struct Core {
     pub picker: Option<crate::shot::Picker>,
     /// Clipboard contents mlcde serves (screenshots).
     pub clip: crate::shot::Clip,
+    /// Screenshots being encoded/saved in the background.
+    pub shots: crate::shot::Jobs,
     /// The built-in compositor (opt-in, see `compositor.rs`).
     pub comp: crate::compositor::State,
     pub thumbs: crate::thumbs::Thumbs,
@@ -459,6 +461,7 @@ impl Core {
             picker: None,
             comp: Default::default(),
             clip: Default::default(),
+            shots: Default::default(),
             thumbs,
             pinch: None,
             xi,
@@ -691,14 +694,16 @@ impl Core {
 
     pub fn report_error(&mut self, msg: impl Into<String>) {
         let msg = msg.into();
-        eprintln!("mlcde: {msg}");
+        crate::log::error!("wm", "{msg}");
         self.error = Some((msg, Instant::now()));
         self.dirty_bar = true;
     }
 
     /// Shows an informational message in the bar for a few seconds.
     pub fn notice(&mut self, msg: impl Into<String>) {
-        self.notice = Some((msg.into(), Instant::now()));
+        let msg = msg.into();
+        crate::log::info!("notice", "{msg}");
+        self.notice = Some((msg, Instant::now()));
         self.dirty_bar = true;
     }
 
@@ -1604,6 +1609,7 @@ impl Core {
             .iter()
             .map(|t| t.next)
             .chain(self.zoom_deadline())
+            .chain(self.picker_grab_deadline())
             .chain(self.error.as_ref().map(|(_, at)| *at + Duration::from_secs(8)))
             .chain(self.notice.as_ref().map(|(_, at)| *at + NOTICE_TIME))
             .min()?;
@@ -1612,6 +1618,7 @@ impl Core {
 
     pub fn fire_timers(&mut self) {
         self.tick_animation();
+        self.picker_retry_grab();
         let now = Instant::now();
         let mut i = 0;
         while i < self.timers.len() {
@@ -1832,7 +1839,17 @@ impl Core {
                 let f = |v: i32| v as f64 / 65536.0;
                 self.zoom_pinch(phase, f(e.scale), (f(e.root_x) as i32, f(e.root_y) as i32));
             }
-            Event::Error(_) => {} // BadWindow etc. from racing with dying clients
+            // BadWindow etc. are mostly races with dying clients: debug level
+            // (kept in the crash ring buffer), visible with MLCDE_LOG=x11=debug.
+            Event::Error(e) => crate::log::debug!(
+                "x11",
+                "{:?} (request {}.{}, value {:#x}, seq {})",
+                e.error_kind,
+                e.major_opcode,
+                e.minor_opcode,
+                e.bad_value,
+                e.sequence
+            ),
             _ => {}
         }
     }

@@ -55,7 +55,7 @@ fn args_to_lua(lua: &Lua, core: &Shared, args: Vec<Arg>) -> mlua::Result<MultiVa
 fn report(core: &Shared, what: &str, e: mlua::Error) {
     // Show only the first line of tracebacks in the bar; full error on stderr.
     let full = e.to_string();
-    eprintln!("mlcde: {what}: {full}");
+    crate::log::error!("lua", "{what}: {full}");
     let short = full.lines().next().unwrap_or("").to_string();
     core.borrow_mut().report_error(format!("{what}: {short}"));
 }
@@ -235,7 +235,7 @@ fn load_config(lua: &Lua, core: &Shared, path: &Path) {
     let result = match &user {
         Ok(src) => lua.load(src.as_str()).set_name(format!("@{}", path.display())).exec(),
         Err(_) => {
-            eprintln!("mlcde: no config at {}, using built-in default", path.display());
+            crate::log::info!("wm", "no config at {}, using built-in default", path.display());
             lua.load(DEFAULT_CONFIG).set_name("@default.lua").exec()
         }
     };
@@ -308,6 +308,16 @@ fn close_clients_gracefully(core: &Shared, limit: Duration) {
 pub fn run(config: Option<PathBuf>) -> Result<(), String> {
     use std::os::fd::AsRawFd;
 
+    let is_restart = std::env::var_os("MLCDE_RESTART").is_some();
+    crate::log::init(!is_restart);
+    crate::log::info!(
+        "wm",
+        "mlcde {} {} (log: {})",
+        env!("CARGO_PKG_VERSION"),
+        if is_restart { "restarting in place" } else { "starting" },
+        crate::log::file_path().map_or("none".into(), |p| p.display().to_string())
+    );
+
     // Retry briefly: when started right after an X server (e.g. `Xephyr :2 & mlcde`),
     // the server may not be accepting connections yet.
     let mut attempt = 0;
@@ -317,7 +327,7 @@ pub fn run(config: Option<PathBuf>) -> Result<(), String> {
             Err(e) if attempt < 30 => {
                 attempt += 1;
                 if attempt == 1 {
-                    eprintln!("mlcde: waiting for display ({e})");
+                    crate::log::warn!("wm", "waiting for display ({e})");
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
@@ -326,7 +336,10 @@ pub fn run(config: Option<PathBuf>) -> Result<(), String> {
     };
     let xfd = conn.stream().as_raw_fd();
     let core: Shared = Rc::new(RefCell::new(Core::new(conn, screen)?));
-    let is_restart = std::env::var_os("MLCDE_RESTART").is_some();
+    if let Some(p) = crate::log::take_crash_report() {
+        crate::log::warn!("wm", "the previous session crashed; report: {}", p.display());
+        core.borrow_mut().report_error(format!("mlcde crashed last session; see {}", p.display()));
+    }
     // SAFETY: single-threaded at this point.
     unsafe { std::env::remove_var("MLCDE_RESTART") };
 
@@ -366,10 +379,17 @@ pub fn run(config: Option<PathBuf>) -> Result<(), String> {
         }
         c.dirty_layout = true;
     }
+    {
+        let c = core.borrow();
+        let mons: Vec<String> =
+            c.monitors.iter().map(|m| format!("{}x{}+{}+{}", m.rect.w, m.rect.h, m.rect.x, m.rect.y)).collect();
+        crate::log::info!("wm", "screen {}x{}, monitors: {}", c.screen_w, c.screen_h, mons.join(", "));
+    }
     core.borrow_mut().emit("startup", vec![]);
 
     let mut pending: Vec<Event> = vec![];
     loop {
+        let turn = std::time::Instant::now();
         // 1. X events
         loop {
             let ev = if pending.is_empty() { core.borrow().conn.poll_for_event() } else { Ok(Some(pending.remove(0))) };
@@ -401,19 +421,29 @@ pub fn run(config: Option<PathBuf>) -> Result<(), String> {
             }
         }
 
+        let took = turn.elapsed();
+        if took > Duration::from_millis(50) {
+            crate::log::warn!("wm", "slow main-loop turn: {} ms", took.as_millis());
+        }
+
         // 3. Wait for X, IPC or the next timer
         if let Ok(Some(ev)) = core.borrow().conn.poll_for_event() {
             pending.push(ev);
             continue;
         }
         let timeout = core.borrow().next_timeout();
+        let shots_fd = core.borrow().shots.fd();
         let mut fds = [
             libc::pollfd { fd: xfd, events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: ipc.fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: shots_fd, events: libc::POLLIN, revents: 0 },
         ];
         poll_fds(&mut fds, timeout);
         if fds[1].revents & libc::POLLIN != 0 {
             ipc.handle(&lua, &core);
+        }
+        if fds[2].revents & libc::POLLIN != 0 {
+            core.borrow_mut().shots_finish();
         }
     }
 

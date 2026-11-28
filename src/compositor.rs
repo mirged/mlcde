@@ -72,6 +72,33 @@ type CreateContextAttribs =
 type SwapIntervalExt = unsafe extern "C" fn(*mut Display, c_ulong, c_int);
 type SwapIntervalMesa = unsafe extern "C" fn(c_uint) -> c_int;
 
+/// libX11 and libGL, loaded on the first compositor start and never unloaded
+/// (issue #36). Dropping x11-dl's handles would `dlclose` the vendor GL stack
+/// on every stop; drivers (NVIDIA in particular) don't expect to be unloaded
+/// and reloaded, and leave TLS destructors and helper threads pointing into
+/// the freed mappings.
+struct Libs {
+    xlib: Xlib,
+    glx: Glx,
+}
+
+// SAFETY: only function pointers and library handles, never mutated or
+// unloaded after loading.
+unsafe impl Send for Libs {}
+unsafe impl Sync for Libs {}
+
+static LIBS: std::sync::OnceLock<Result<Libs, String>> = std::sync::OnceLock::new();
+
+fn libs() -> Result<&'static Libs, String> {
+    LIBS.get_or_init(|| {
+        let xlib = Xlib::open().map_err(|e| gl_err(&format!("libX11: {e}")))?;
+        let glx = Glx::open().map_err(|e| gl_err(&format!("libGL: {e}")))?;
+        Ok(Libs { xlib, glx })
+    })
+    .as_ref()
+    .map_err(|e| e.clone())
+}
+
 /// Last error code seen on the Xlib connection (0 = none). Xlib's default
 /// handler would exit the process; ours just records the error.
 static XERR: AtomicU8 = AtomicU8::new(0);
@@ -135,8 +162,8 @@ struct Program {
 }
 
 pub struct Compositor {
-    xlib: Xlib,
-    glx: Glx,
+    xlib: &'static Xlib,
+    glx: &'static Glx,
     dpy: *mut Display,
     ctx: GLXContext,
     gl: glow::Context,
@@ -563,8 +590,8 @@ impl Compositor {
 
 /// GLX/GL setup, before the result is moved into the [`Compositor`].
 struct Gl {
-    xlib: Xlib,
-    glx: Glx,
+    xlib: &'static Xlib,
+    glx: &'static Glx,
     dpy: *mut Display,
     ctx: GLXContext,
     /// Created in `attach`, once the context is current (glow queries GL_VERSION).
@@ -591,8 +618,8 @@ impl Gl {
     }
 
     fn open(screen: usize, root_visual: Visualid) -> Result<Gl, String> {
-        let xlib = Xlib::open().map_err(|e| gl_err(&format!("libX11: {e}")))?;
-        let glx = Glx::open().map_err(|e| gl_err(&format!("libGL: {e}")))?;
+        let libs = libs()?;
+        let (xlib, glx) = (&libs.xlib, &libs.glx);
         // SAFETY: plain Xlib/GLX calls; every pointer is checked before use.
         unsafe {
             (xlib.XSetErrorHandler)(Some(on_xerror));
@@ -939,6 +966,8 @@ fn run_thread(
     tx: std::sync::mpsc::Sender<Result<String, String>>,
 ) {
     use std::os::fd::AsRawFd;
+    // a stack overflow in here still reaches the crash handler
+    let _alt = crate::log::alt_stack();
     let setup = || -> Result<(RustConnection, Compositor), String> {
         let (conn, screen_num) = RustConnection::connect(None).map_err(|e| gl_err(&e.to_string()))?;
         let screen = conn.setup().roots[screen_num].clone();
@@ -1051,16 +1080,17 @@ impl Core {
             self.comp.error = None;
             return;
         }
-        // fullscreen: suspend while a window covers the whole screen
+        // fullscreen: suspend while a window covers a whole monitor. Checking
+        // against the root would never match with more than one monitor (#39).
         let cover =
             opts.unredirect_fullscreen && self.zoom.is_none() && self.menu.is_none() && self.picker.is_none() && {
-                let (sw, sh) = (self.screen_w, self.screen_h);
-                self.clients
-                    .iter()
-                    .any(|(&w, c)| c.fullscreen && self.is_visible(w) && c.geom.w >= sw && c.geom.h >= sh)
+                self.clients.iter().any(|(&w, c)| {
+                    c.fullscreen && self.is_visible(w) && self.monitors.iter().any(|m| c.geom.covers(&m.rect))
+                })
             };
         if self.comp.active.is_some() {
             if cover {
+                crate::log::info!("compositor", "suspending: a fullscreen window covers a monitor");
                 self.comp_stop();
                 self.comp.suspended = true;
             }
@@ -1071,13 +1101,14 @@ impl Core {
                 return;
             }
             self.comp.suspended = false;
+            crate::log::info!("compositor", "resuming: no fullscreen window any more");
         }
         if self.comp.error.is_some() {
             return; // failed with this config already; don't retry every turn
         }
         match Handle::spawn(opts, bg) {
             Ok(h) => {
-                eprintln!("mlcde: compositor on ({})", h.renderer);
+                crate::log::info!("compositor", "on ({})", h.renderer);
                 self.comp.active = Some(h);
                 self.comp.started_with = Some(key);
                 self.thumbs.external_redirect = true;
@@ -1094,7 +1125,7 @@ impl Core {
             h.stop();
             self.comp.started_with = None;
             self.thumbs.external_redirect = false;
-            eprintln!("mlcde: compositor off");
+            crate::log::info!("compositor", "off");
         }
     }
 

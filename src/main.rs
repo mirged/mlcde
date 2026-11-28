@@ -7,6 +7,7 @@ mod input;
 mod ipc;
 mod keys;
 mod layout;
+mod log;
 mod lua_api;
 mod menu;
 mod outputs;
@@ -92,11 +93,24 @@ fn main() {
             }
             "screenshot" => {
                 let code = screenshot_call(args.collect()).unwrap_or_else(|e| die(&e));
-                match ipc::send(&code) {
-                    Ok(true) => return,
-                    Ok(false) => std::process::exit(1),
-                    Err(e) => die(&e),
+                let out = ipc::request(&code).unwrap_or_else(|e| die(&e));
+                if out.starts_with("error: ") {
+                    eprintln!("{out}");
+                    std::process::exit(1);
                 }
+                // The WM encodes and writes in the background: wait for the
+                // file (written atomically) so `mlcde screenshot -o f && use f` works.
+                if out.starts_with('/') {
+                    let p = PathBuf::from(&out);
+                    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                    while !p.exists() && std::time::Instant::now() < until {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                }
+                if !out.is_empty() && out != "nil" {
+                    println!("{out}");
+                }
+                return;
             }
             "settings" => {
                 if let Err(e) = settings::run(args.next()) {

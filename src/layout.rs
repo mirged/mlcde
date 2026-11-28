@@ -18,6 +18,10 @@ impl Rect {
     pub fn contains(&self, px: i32, py: i32) -> bool {
         px >= self.x && px < self.x + self.w && py >= self.y && py < self.y + self.h
     }
+    /// True if `o` lies entirely inside `self`.
+    pub fn covers(&self, o: &Rect) -> bool {
+        self.x <= o.x && self.y <= o.y && self.x + self.w >= o.x + o.w && self.y + self.h >= o.y + o.h
+    }
     pub fn center(&self) -> (i32, i32) {
         (self.x + self.w / 2, self.y + self.h / 2)
     }
@@ -166,6 +170,16 @@ mod tests {
     fn covers(area: Rect, rects: &[Rect]) -> bool {
         let total: i64 = rects.iter().map(|r| r.w as i64 * r.h as i64).sum();
         total == area.w as i64 * area.h as i64
+    }
+
+    #[test]
+    fn covers_whole_monitor_only() {
+        let left = Rect::new(0, 0, 1920, 1080);
+        let right = Rect::new(1920, 0, 2560, 1440);
+        let game = Rect::new(1920, 0, 2560, 1440);
+        assert!(game.covers(&right));
+        assert!(!game.covers(&left));
+        assert!(!Rect::new(1920, 0, 2560, 1400).covers(&right));
     }
 
     #[test]

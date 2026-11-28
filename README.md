@@ -263,6 +263,12 @@ Esc or right click cancels. The image is saved as a PNG to
 `$XDG_PICTURES_DIR/Screenshots` and copied to the clipboard as `image/png`
 (mlcde itself owns the clipboard, so no helper has to keep running).
 
+Freezing and dimming happen inside the X server, so the picker opens at once
+even while a game keeps the GPU busy. Only the chosen area is read back, and the
+PNG is encoded and written on a background thread: `de.screenshot` returns the
+path straight away, and the `screenshot` hook fires once the file exists
+(`mlcde screenshot` waits for it before printing the path).
+
 ```sh
 mlcde screenshot                    # pick a region or window
 mlcde screenshot screen -o ~/a.png  # also: window, monitor; --no-save, --no-clipboard
@@ -401,6 +407,34 @@ mlcde msg 'de.layout.set("grid")'
 mlcde msg 'de.bar.set("mail", { text = "3 new", fg = "#f9e2af" })'
 xsetroot -name "anything"          # shown by the built-in "status" widget
 ```
+
+## Logging
+
+mlcde logs to `~/.local/state/mlcde/mlcde.log` (`$XDG_STATE_HOME`), with
+timestamps, levels and a subsystem per line (`wm`, `x11`, `lua`, `compositor`,
+`notice`, ...). Each new session moves the previous log to `mlcde.log.1`
+(three are kept, and big files rotate). Only warnings and errors go to stderr,
+which gdm puts in the journal.
+
+If mlcde crashes (a panic, or a signal such as SIGSEGV inside a GPU driver),
+the crash, the thread it happened on and the last 2000 log lines (debug level)
+are written to `~/.local/state/mlcde/crash.log`, and the next session tells you
+in the bar. For a full backtrace, install `systemd-coredump` and run
+`coredumpctl gdb mlcde`.
+
+```sh
+MLCDE_LOG=info,compositor=debug,x11=debug mlcde   # per-subsystem levels at startup
+mlcde msg 'de.log.level("x11", "debug")'           # change a level at runtime
+mlcde msg 'de.log.tail(50)'                        # last lines, from memory
+```
+
+```lua
+de.config { log = { level = "info", stderr = "warn", targets = { compositor = "debug" } } }
+de.log("hello")                  -- info under "lua" (so does print)
+de.log.warn("something odd")     -- also error, info, debug, trace
+```
+
+Attach `mlcde.log` (and `crash.log` if there is one) to bug reports.
 
 ## Architecture
 

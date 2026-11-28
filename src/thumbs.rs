@@ -75,6 +75,11 @@ impl Thumbs {
         t
     }
 
+    /// The RENDER format of root-depth pixmaps, if RENDER is usable.
+    pub fn root_picture_format(&self) -> Option<Pictformat> {
+        (self.root_format != 0).then_some(self.root_format)
+    }
+
     pub fn redirect(&self, conn: &RustConnection, root: Window, on: bool) {
         if !self.available || self.external_redirect {
             return;

@@ -946,14 +946,64 @@ pub fn install(lua: &Lua, core: &Shared, is_restart: bool) -> mlua::Result<()> {
             Ok(())
         })?,
     )?;
-    de.set(
-        "log",
-        lua.create_function(|_, args: Variadic<Value>| {
-            let parts: Vec<String> = args.iter().map(|v| v.to_string().unwrap_or_else(|_| format!("{v:?}"))).collect();
-            eprintln!("mlcde[lua]: {}", parts.join(" "));
-            Ok(())
-        })?,
-    )?;
+    // Logging (issue #43). `de.log(...)` and `print(...)` log at info under
+    // the "lua" target; `de.log.warn(...)` etc. pick the level;
+    // `de.log.level("compositor", "debug")`, `de.log.level("debug")` (default)
+    // and `de.log.tail(50)` control and read it at runtime (`mlcde msg`).
+    {
+        use crate::log::Level;
+        let join = |args: &Variadic<Value>| {
+            args.iter().map(|v| v.to_string().unwrap_or_else(|_| format!("{v:?}"))).collect::<Vec<_>>().join(" ")
+        };
+        let log = lua.create_table()?;
+        for (name, lv) in [
+            ("error", Level::Error),
+            ("warn", Level::Warn),
+            ("info", Level::Info),
+            ("debug", Level::Debug),
+            ("trace", Level::Trace),
+        ] {
+            log.set(
+                name,
+                lua.create_function(move |_, args: Variadic<Value>| {
+                    crate::log::log_at!(lv, "lua", "{}", join(&args));
+                    Ok(())
+                })?,
+            )?;
+        }
+        log.set(
+            "level",
+            lua.create_function(|_, (a, b): (Option<String>, Option<String>)| {
+                let parse = |s: &str| Level::parse(s).ok_or_else(|| rt(format!("log.level: unknown level '{s}'")));
+                match (a, b) {
+                    (Some(t), Some(l)) => crate::log::set_level(Some(&t), parse(&l)?),
+                    (Some(l), None) if Level::parse(&l).is_some() => crate::log::set_level(None, parse(&l)?),
+                    (Some(t), None) => return Ok(crate::log::level(Some(&t)).name().to_lowercase()),
+                    (None, _) => return Ok(crate::log::level(None).name().to_lowercase()),
+                }
+                Ok(String::new())
+            })?,
+        )?;
+        log.set("tail", lua.create_function(|_, n: Option<usize>| Ok(crate::log::tail(n.unwrap_or(50)).join("\n")))?)?;
+        log.set("file", lua.create_function(|_, ()| Ok(crate::log::file_path().map(|p| p.display().to_string())))?)?;
+        let meta = lua.create_table()?;
+        meta.set(
+            "__call",
+            lua.create_function(move |_, (_, args): (Value, Variadic<Value>)| {
+                crate::log::info!("lua", "{}", join(&args));
+                Ok(())
+            })?,
+        )?;
+        log.set_metatable(Some(meta))?;
+        de.set("log", log)?;
+        lua.globals().set(
+            "print",
+            lua.create_function(move |_, args: Variadic<Value>| {
+                crate::log::info!("lua", "{}", join(&args));
+                Ok(())
+            })?,
+        )?;
+    }
     de.set(
         "notify",
         func(lua, core, |_, c, msg: String| {
