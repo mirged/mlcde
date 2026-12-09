@@ -57,11 +57,16 @@ It includes:
 ## Build and install
 
 ```sh
-cargo build --release
-sudo install -Dm755 target/release/mlcde /usr/local/bin/mlcde
-sudo install -Dm644 mlcde.desktop /usr/share/xsessions/mlcde.desktop   # for display managers
-sudo install -Dm644 doc/mlcde.1 /usr/local/share/man/man1/mlcde.1
+make                      # cargo build --release
+sudo make install         # /usr/local: binary, man page, docs, xsession entry
+sudo make uninstall
 ```
+
+`PREFIX` and `DESTDIR` work as usual (`make install DESTDIR=/tmp/pkg
+PREFIX=/usr`). The session entry always goes to `/usr/share/xsessions`, where
+display managers look (`XSESSIONS=` to change it). On Debian and Ubuntu,
+`cargo install cargo-deb && make deb` builds `target/debian/mlcde_*.deb`;
+tagged releases on GitHub come with the binary and the .deb attached.
 
 You can also start it from `~/.xinitrc` with `exec mlcde`. Lua 5.4 is vendored
 (built in), so it has no runtime dependencies besides X11 and `fc-match` (used

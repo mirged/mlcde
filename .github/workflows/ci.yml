@@ -51,3 +51,25 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends xvfb fontconfig fonts-dejavu-core
       - name: Integration tests
         run: cargo test --features xtest --test xvfb
+
+  release:
+    # On a v* tag: attach the binary and a .deb to the GitHub release.
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [check, xvfb]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --locked
+      - name: Debian package
+        run: cargo install --locked cargo-deb && cargo deb --no-build
+      - name: Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            target/release/mlcde
+            target/debian/*.deb
