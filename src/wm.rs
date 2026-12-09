@@ -349,6 +349,8 @@ pub struct Core {
     pub wallpaper: crate::wallpaper::State,
     /// Desktop notifications (see `notify.rs`).
     pub notes: crate::notify::State,
+    /// MIT-SHM for screenshots: None until tried, then whether it works (#30).
+    pub shm: std::cell::Cell<Option<bool>>,
     pub dirty_wallpaper: bool,
     /// The built-in compositor (opt-in, see `compositor.rs`).
     pub comp: crate::compositor::State,
@@ -561,6 +563,7 @@ impl Core {
             tray: None,
             wallpaper: Default::default(),
             notes: Default::default(),
+            shm: Default::default(),
             dirty_wallpaper: false,
             thumbs,
             pinch: None,

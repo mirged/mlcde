@@ -360,8 +360,82 @@ impl Core {
         self.grab(self.root, r)
     }
 
-    /// Reads `r` from a window or a root-sized pixmap.
+    /// Reads `r` from a window or a pixmap: through shared memory when the
+    /// server offers MIT-SHM (#30), else with a plain GetImage.
     fn grab(&self, d: Drawable, r: Rect) -> Result<Image, String> {
+        if let Some(img) = self.grab_shm(d, r) {
+            return img;
+        }
+        self.grab_socket(d, r)
+    }
+
+    /// MIT-SHM GetImage: the server writes the pixels straight into a shared
+    /// segment instead of sending them through the socket. None if SHM isn't
+    /// usable (no extension, or a remote display: the attach fails once and
+    /// isn't tried again).
+    fn grab_shm(&self, d: Drawable, r: Rect) -> Option<Result<Image, String>> {
+        use x11rb::protocol::shm::ConnectionExt as _;
+        if self.shm.get() == Some(false) {
+            return None;
+        }
+        if self.shm.get().is_none() {
+            let ok = self.conn.extension_information(x11rb::protocol::shm::X11_EXTENSION_NAME).ok().flatten().is_some()
+                && self.conn.shm_query_version().ok().and_then(|c| c.reply().ok()).is_some();
+            self.shm.set(Some(ok));
+            if !ok {
+                return None;
+            }
+        }
+        let (w, h) = (r.w as usize, r.h as usize);
+        let size = w * h * 4;
+        if size == 0 {
+            return None;
+        }
+        // SAFETY: plain SysV shared memory calls; every path below detaches and
+        // the segment is marked for removal right after the server attached it.
+        let id = unsafe { libc::shmget(libc::IPC_PRIVATE, size, libc::IPC_CREAT | 0o600) };
+        if id < 0 {
+            return None;
+        }
+        let addr = unsafe { libc::shmat(id, std::ptr::null(), 0) };
+        if addr as isize == -1 {
+            unsafe { libc::shmctl(id, libc::IPC_RMID, std::ptr::null_mut()) };
+            return None;
+        }
+        let seg = self.conn.generate_id().ok();
+        let attached = seg
+            .is_some_and(|seg| self.conn.shm_attach(seg, id as u32, false).ok().and_then(|c| c.check().ok()).is_some());
+        unsafe { libc::shmctl(id, libc::IPC_RMID, std::ptr::null_mut()) };
+        let detach = || unsafe {
+            libc::shmdt(addr);
+        };
+        let Some(seg) = seg.filter(|_| attached) else {
+            detach();
+            crate::log::info!("shot", "MIT-SHM not usable here; screenshots use GetImage");
+            self.shm.set(Some(false));
+            return None;
+        };
+        let reply = self
+            .conn
+            .shm_get_image(d, r.x as i16, r.y as i16, r.w as u16, r.h as u16, !0, ImageFormat::Z_PIXMAP.into(), seg, 0)
+            .map_err(|e| e.to_string())
+            .and_then(|c| c.reply().map_err(|e| format!("ShmGetImage failed: {e}")));
+        let _ = self.conn.shm_detach(seg);
+        let out = reply.and_then(|rep| {
+            if rep.depth != 24 && rep.depth != 32 || (rep.size as usize) < size {
+                return Err(format!("unsupported screen format (depth {})", rep.depth));
+            }
+            // SAFETY: the segment is `size` bytes, attached at `addr`, and the
+            // reply means the server finished writing it.
+            let bytes = unsafe { std::slice::from_raw_parts(addr as *const u8, size) };
+            let px = bytes.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes([b[0], b[1], b[2], 0])).collect();
+            Ok(Image { w, h, px })
+        });
+        detach();
+        Some(out)
+    }
+
+    fn grab_socket(&self, d: Drawable, r: Rect) -> Result<Image, String> {
         let img = self
             .conn
             .get_image(ImageFormat::Z_PIXMAP, d, r.x as i16, r.y as i16, r.w as u16, r.h as u16, !0)
