@@ -13,6 +13,15 @@
 //! result comes back through [`Jobs`] and finishes on the main loop (clipboard,
 //! notice, `screenshot` hook).
 //!
+//! Window captures (window mode, a click on a window in the picker, and a
+//! fullscreen client covering the area, issues #31 and #33) read the window's
+//! own contents rather than the screen: nothing that overlaps it, and the
+//! part off the screen too. A window that is already redirected (compositor
+//! on, zoom view open) is read at once through NameWindowPixmap. Otherwise it
+//! is redirected for the capture, asked to repaint (Expose), and read once
+//! its Damage goes quiet or after WIN_WAIT: a fullscreen game that flips
+//! pages is then read from a complete frame instead of the front buffer.
+//!
 //! The clipboard is served by the WM itself (it outlives any helper process),
 //! as `image/png`, with INCR transfers for images larger than one request.
 
@@ -270,8 +279,9 @@ pub struct Picker {
     dim: Pixmap,
     gc: Gcontext,
     cursor: Cursor,
-    /// Window rectangles (root coordinates), topmost first.
-    targets: Vec<Rect>,
+    /// Window rectangles (root coordinates), topmost first, with the client
+    /// window (None for the bars).
+    targets: Vec<(Option<Window>, Rect)>,
     start: Option<(i32, i32)>,
     cur: (i32, i32),
     /// Everything drawn last frame, so it can be cleared back to the dim image.
@@ -280,6 +290,25 @@ pub struct Picker {
     /// may hold them for a moment) until this deadline; None once grabbed.
     grab_until: Option<Instant>,
 }
+
+/// A capture of one window's own contents (#31, #33), waiting for the
+/// window to repaint into the pixmap we redirected it to.
+pub struct WinShot {
+    win: Window,
+    opts: Opts,
+    /// The part to keep, in the window's coordinates (None: all of it).
+    crop: Option<Rect>,
+    /// We redirected the window for this capture: undo it when done.
+    redirected: bool,
+    damage: u32,
+    deadline: Instant,
+    last_damage: Option<Instant>,
+}
+
+/// Longest wait for a redirected window to repaint.
+const WIN_WAIT: Duration = Duration::from_millis(600);
+/// The window counts as repainted once no damage came for this long.
+const WIN_QUIET: Duration = Duration::from_millis(80);
 
 /// How long the picker keeps retrying its grabs before giving up.
 const GRAB_WAIT: Duration = Duration::from_millis(500);
@@ -331,12 +360,155 @@ impl Core {
             }
             Mode::Window => {
                 let w = self.focused.ok_or("no focused window")?;
-                self.window_rect(w).ok_or("can't get the focused window's geometry")?
+                return self.capture_window(w, None, opts).map(Some);
             }
         };
         let r = clamp(r, root).ok_or("nothing to capture: the area is off-screen")?;
+        if let Some((w, crop)) = self.fullscreen_covering(r) {
+            return self.capture_window(w, Some(crop), opts).map(Some);
+        }
         let img = self.grab_root(r)?;
         self.deliver(img, &opts).map(Some)
+    }
+
+    /// A fullscreen client whose window covers all of `r` (root coordinates),
+    /// with `r` in its coordinates. Without a compositor a game's frames may
+    /// never reach the root window's contents (#31), so it's read directly.
+    fn fullscreen_covering(&self, r: Rect) -> Option<(Window, Rect)> {
+        self.clients.values().filter(|c| c.fullscreen && self.on_screen(c.win)).find_map(|c| {
+            let wr = self.window_rect(c.win)?;
+            let inside = r.x >= wr.x && r.y >= wr.y && r.x + r.w <= wr.x + wr.w && r.y + r.h <= wr.y + wr.h;
+            inside.then(|| (c.win, Rect::new(r.x - wr.x, r.y - wr.y, r.w, r.h)))
+        })
+    }
+
+    /// Where a capture will be saved, reserved now so a delayed one keeps
+    /// its name (and two quick ones get different names).
+    fn plan(&mut self, opts: &mut Opts) -> Result<String, String> {
+        if !opts.save {
+            return Ok("clipboard".into());
+        }
+        let p = match &opts.file {
+            Some(f) => f.clone(),
+            None => {
+                let dir = default_dir(self.cfg.screenshot.dir.as_deref());
+                std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+                unique(&dir, &file_name(&local_now()), &self.shots.pending)
+            }
+        };
+        self.shots.pending.insert(p.clone());
+        opts.file = Some(p.clone());
+        Ok(p.to_string_lossy().into_owned())
+    }
+
+    /// Captures `win`'s own contents (or `crop` of it). Returns where it will
+    /// be saved; it may finish a little later (see [`WinShot`]).
+    fn capture_window(&mut self, win: Window, crop: Option<Rect>, mut opts: Opts) -> Result<String, String> {
+        if let Some(img) = self.read_window(win, crop) {
+            return self.deliver(img?, &opts);
+        }
+        // not redirected: without XComposite, read the screen as before
+        if self.winshot.is_some() || !self.thumbs.available {
+            let r = self.window_rect(win).ok_or("can't get the window's geometry")?;
+            let r = match crop {
+                Some(c) => Rect::new(r.x + c.x, r.y + c.y, c.w, c.h),
+                None => r,
+            };
+            let r = clamp(r, Rect::new(0, 0, self.screen_w, self.screen_h)).ok_or("the window is off-screen")?;
+            let img = self.grab_root(r)?;
+            return self.deliver(img, &opts);
+        }
+        use x11rb::protocol::composite::{ConnectionExt as _, Redirect};
+        use x11rb::protocol::damage::{ConnectionExt as _, ReportLevel};
+        if self.conn.composite_redirect_window(win, Redirect::AUTOMATIC).ok().and_then(|c| c.check().ok()).is_none() {
+            return Err("can't redirect the window".into());
+        }
+        let what = self.plan(&mut opts)?;
+        let mut damage = NONE;
+        if !self.damage_ready.get() {
+            let ok = self.conn.damage_query_version(1, 1).ok().and_then(|c| c.reply().ok()).is_some();
+            self.damage_ready.set(ok);
+        }
+        if self.damage_ready.get()
+            && let Ok(id) = self.conn.generate_id()
+            && self.conn.damage_create(id, win, ReportLevel::NON_EMPTY).is_ok()
+        {
+            damage = id;
+        }
+        // the new pixmap starts as a copy of the screen (with whatever overlaps
+        // the window): ask the client to repaint all of it
+        let _ = self.conn.clear_area(true, win, 0, 0, 0, 0);
+        let _ = self.conn.flush();
+        self.winshot = Some(WinShot {
+            win,
+            opts,
+            crop,
+            redirected: true,
+            damage,
+            deadline: Instant::now() + WIN_WAIT,
+            last_damage: None,
+        });
+        Ok(what)
+    }
+
+    /// Reads a redirected window's pixmap: None if it isn't redirected.
+    fn read_window(&self, win: Window, crop: Option<Rect>) -> Option<Result<Image, String>> {
+        use x11rb::protocol::composite::ConnectionExt as _;
+        let g = self.conn.get_geometry(win).ok()?.reply().ok()?;
+        let pix = self.conn.generate_id().ok()?;
+        self.conn.composite_name_window_pixmap(win, pix).ok()?.check().ok()?;
+        // the pixmap includes the border
+        let bw = g.border_width as i32;
+        let inside = Rect::new(0, 0, g.width as i32, g.height as i32);
+        let area = match crop {
+            Some(c) => clamp(c, inside),
+            None => Some(inside),
+        };
+        let img = match area {
+            Some(a) => self.grab(pix, Rect::new(a.x + bw, a.y + bw, a.w, a.h)),
+            None => Err("nothing to capture".into()),
+        };
+        let _ = self.conn.free_pixmap(pix);
+        Some(img)
+    }
+
+    /// DamageNotify for a window capture: the window is repainting.
+    pub fn winshot_damage(&mut self, damage: u32) -> bool {
+        use x11rb::protocol::damage::ConnectionExt as _;
+        let Some(w) = self.winshot.as_mut().filter(|w| w.damage == damage && damage != NONE) else { return false };
+        w.last_damage = Some(Instant::now());
+        let _ = self.conn.damage_subtract(damage, NONE, NONE);
+        true
+    }
+
+    pub fn winshot_deadline(&self) -> Option<Instant> {
+        let w = self.winshot.as_ref()?;
+        Some(w.last_damage.map_or(w.deadline, |t| (t + WIN_QUIET).min(w.deadline)))
+    }
+
+    /// Called from the timers: finishes a window capture once it repainted.
+    pub fn winshot_tick(&mut self) {
+        let now = Instant::now();
+        if self.winshot_deadline().is_none_or(|t| t > now) {
+            return;
+        }
+        let Some(w) = self.winshot.take() else { return };
+        let img = self.read_window(w.win, w.crop).unwrap_or_else(|| Err("the window went away".into()));
+        use x11rb::protocol::composite::{ConnectionExt as _, Redirect};
+        use x11rb::protocol::damage::ConnectionExt as _;
+        if w.damage != NONE {
+            let _ = self.conn.damage_destroy(w.damage);
+        }
+        if w.redirected {
+            let _ = self.conn.composite_unredirect_window(w.win, Redirect::AUTOMATIC);
+        }
+        let r = img.and_then(|img| self.deliver(img, &w.opts));
+        if let Err(e) = r {
+            if let Some(p) = &w.opts.file {
+                self.shots.pending.remove(p);
+            }
+            self.report_error(format!("screenshot: {e}"));
+        }
     }
 
     fn pointer(&self) -> (i32, i32) {
@@ -635,7 +807,7 @@ impl Core {
     }
 
     /// Visible managed windows and bars, topmost first, for click-to-pick.
-    fn pick_targets(&self) -> Vec<Rect> {
+    fn pick_targets(&self) -> Vec<(Option<Window>, Rect)> {
         let Ok(Ok(tree)) = self.conn.query_tree(self.root).map(|c| c.reply()) else { return vec![] };
         let bars: Vec<Window> = self.monitors.iter().map(|m| m.bar).collect();
         let wins: Vec<Window> =
@@ -646,7 +818,7 @@ impl Core {
             if a.and_then(|c| c.reply().ok()).is_some_and(|a| a.map_state == MapState::VIEWABLE)
                 && let Some(r) = self.window_rect(*w)
             {
-                out.push(r);
+                out.push((self.clients.contains_key(w).then_some(*w), r));
             }
         }
         out.reverse();
@@ -656,7 +828,7 @@ impl Core {
     fn picker_target(&self, x: i32, y: i32) -> Option<Rect> {
         let p = self.picker.as_ref()?;
         let root = Rect::new(0, 0, self.screen_w, self.screen_h);
-        p.targets.iter().find(|r| r.contains(x, y)).and_then(|r| clamp(*r, root))
+        p.targets.iter().find(|t| t.1.contains(x, y)).and_then(|t| clamp(t.1, root))
     }
 
     /// The rectangle the picker would capture right now.
@@ -769,6 +941,28 @@ impl Core {
 
     fn finish_picker(&mut self, r: Rect) {
         let root = Rect::new(0, 0, self.screen_w, self.screen_h);
+        // a click on a window: that window's own contents, all of it (#33);
+        // a selection inside a fullscreen client: read from the client (#31)
+        let clicked = self.picker.as_ref().and_then(|p| {
+            let dragged = p.start.is_some_and(|s| dragged(s, p.cur));
+            if dragged {
+                return None;
+            }
+            p.targets.iter().find(|t| t.1.contains(p.cur.0, p.cur.1)).and_then(|t| t.0)
+        });
+        let window = clicked.map(|w| (w, None)).or_else(|| {
+            let r = clamp(r, root)?;
+            self.fullscreen_covering(r).map(|(w, c)| (w, Some(c)))
+        });
+        if let Some((w, crop)) = window
+            && let Some(opts) = self.picker.as_ref().map(|p| p.opts.clone())
+        {
+            self.close_picker();
+            if let Err(e) = self.capture_window(w, crop, opts) {
+                self.report_error(format!("screenshot: {e}"));
+            }
+            return;
+        }
         // read back just the selection, from the frozen copy
         let img = match (self.picker.as_ref(), clamp(r, root)) {
             (Some(p), Some(r)) => {

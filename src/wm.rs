@@ -338,6 +338,9 @@ pub struct Core {
     pub dirty_zoom: bool,
     /// The screenshot region picker, while open.
     pub picker: Option<crate::shot::Picker>,
+    /// A window capture waiting for the window to repaint (#31, #33).
+    pub winshot: Option<crate::shot::WinShot>,
+    pub damage_ready: std::cell::Cell<bool>,
     /// Clipboard contents mlcde serves (screenshots).
     pub clip: crate::shot::Clip,
     /// Screenshots being encoded/saved in the background.
@@ -555,6 +558,8 @@ impl Core {
             menu: None,
             zoom: None,
             dirty_zoom: false,
+            winshot: None,
+            damage_ready: Default::default(),
             picker: None,
             procs: Default::default(),
             comp: Default::default(),
@@ -2064,6 +2069,7 @@ impl Core {
             .chain(self.notice.as_ref().map(|(_, at)| *at + NOTICE_TIME))
             .chain(self.procs.next_timeout().map(|d| Instant::now() + d))
             .chain(self.notify_deadline())
+            .chain(self.winshot_deadline())
             .min()?;
         Some(t.saturating_duration_since(Instant::now()))
     }
@@ -2081,6 +2087,7 @@ impl Core {
     pub fn fire_timers(&mut self) {
         self.tick_animation();
         self.notify_expire();
+        self.winshot_tick();
         self.picker_retry_grab();
         let now = Instant::now();
         let mut i = 0;
@@ -2240,6 +2247,9 @@ impl Core {
             Event::SelectionRequest(e) => self.on_selection_request(e),
             Event::SelectionClear(e) => self.on_selection_clear(e),
             Event::ClientMessage(e) => self.on_client_message(e),
+            Event::DamageNotify(e) => {
+                self.winshot_damage(e.damage);
+            }
             Event::Expose(e) => {
                 if let Some(p) = self.picker.as_mut().filter(|p| p.win == e.window) {
                     if e.count == 0 {

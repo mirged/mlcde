@@ -313,7 +313,16 @@ Freezing and dimming happen inside the X server, so the picker opens at once
 even while a game keeps the GPU busy. Only the chosen area is read back, and the
 PNG is encoded and written on a background thread: `de.screenshot` returns the
 path straight away, and the `screenshot` hook fires once the file exists
-(`mlcde screenshot` waits for it before printing the path).
+(`mlcde screenshot` waits for it before printing the path). Pixels are read
+through MIT-SHM when the server has it.
+
+A window (window mode, or a click on a window in the picker) is captured from
+its own contents: nothing that overlaps it, and also the part that hangs off
+the screen. The same goes for an area covered by a fullscreen window, so a
+game that flips pages is read from a complete frame rather than the front
+buffer, which without a compositor can be black, stale or torn. Without the
+compositor this briefly redirects the window and waits (up to 0.6 s) for it
+to repaint; with it the capture is immediate.
 
 ```sh
 mlcde screenshot                    # pick a region or window
