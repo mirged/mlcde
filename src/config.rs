@@ -33,6 +33,10 @@ pub struct BarConfig {
     pub right: Vec<String>,
     pub hide_empty_workspaces: bool,
     pub separator: String,
+    /// 1-based monitor whose bar shows the `tray` widget.
+    pub tray_monitor: u16,
+    /// Icon size in pixels; 0 = bar height - 4.
+    pub tray_icon_size: u16,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -236,6 +240,8 @@ impl Default for Config {
                 right: vec!["status".into()],
                 hide_empty_workspaces: false,
                 separator: String::new(),
+                tray_monitor: 1,
+                tray_icon_size: 0,
             },
         }
     }
@@ -602,6 +608,8 @@ impl Config {
         bar.set("right", b.right.clone())?;
         bar.set("hide_empty_workspaces", b.hide_empty_workspaces)?;
         bar.set("separator", b.separator.clone())?;
+        bar.set("tray_monitor", b.tray_monitor)?;
+        bar.set("tray_icon_size", b.tray_icon_size)?;
         t.set("bar", bar)?;
         Ok(t)
     }
@@ -627,6 +635,8 @@ impl Config {
                 "right" => b.right = string_list(v).map_err(err)?,
                 "hide_empty_workspaces" => b.hide_empty_workspaces = boolean(v).map_err(err)?,
                 "separator" => b.separator = string(v).map_err(err)?,
+                "tray_monitor" => b.tray_monitor = (num(v).map_err(err)? as u16).max(1),
+                "tray_icon_size" => b.tray_icon_size = num(v).map_err(err)? as u16,
                 _ => return Err(mlua::Error::runtime(format!("unknown bar option '{k}'"))),
             }
         }

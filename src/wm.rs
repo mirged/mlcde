@@ -40,6 +40,12 @@ x11rb::atom_manager! {
         WM_NORMAL_HINTS,
         WM_TRANSIENT_FOR,
         UTF8_STRING,
+        MANAGER,
+        _NET_SYSTEM_TRAY_OPCODE,
+        _NET_SYSTEM_TRAY_ORIENTATION,
+        _NET_SYSTEM_TRAY_VISUAL,
+        _XEMBED,
+        _XEMBED_INFO,
         _NET_SUPPORTED,
         _NET_SUPPORTING_WM_CHECK,
         _NET_WM_NAME,
@@ -336,6 +342,8 @@ pub struct Core {
     pub shots: crate::shot::Jobs,
     /// Commands run by `de.spawn_read`, whose output is still coming.
     pub procs: crate::procs::Procs,
+    /// The system tray, while a bar section lists `tray` (see `tray.rs`).
+    pub tray: Option<crate::tray::Tray>,
     /// The built-in compositor (opt-in, see `compositor.rs`).
     pub comp: crate::compositor::State,
     pub thumbs: crate::thumbs::Thumbs,
@@ -544,6 +552,7 @@ impl Core {
             comp: Default::default(),
             clip: Default::default(),
             shots: Default::default(),
+            tray: None,
             thumbs,
             pinch: None,
             xi,
@@ -611,7 +620,10 @@ impl Core {
             if a.override_redirect || a.map_state != MapState::VIEWABLE {
                 continue;
             }
-            if self.prop_window(w, self.atoms.WM_TRANSIENT_FOR).is_some() {
+            if self.is_tray_icon(w) {
+                // put back on the root window when the last mlcde exited
+                self.tray_dock(w);
+            } else if self.prop_window(w, self.atoms.WM_TRANSIENT_FOR).is_some() {
                 transients.push(w);
             } else {
                 self.manage(w);
@@ -675,6 +687,10 @@ impl Core {
         }
     }
 
+    pub fn intern(&self, name: &str) -> Atom {
+        self.conn.intern_atom(false, name.as_bytes()).ok().and_then(|c| c.reply().ok()).map_or(NONE, |r| r.atom)
+    }
+
     pub fn bar_height(&self) -> i32 {
         if !self.cfg.bar.enabled {
             0
@@ -707,6 +723,7 @@ impl Core {
         // Drop extra monitors.
         while self.monitors.len() > rects.len() {
             let Some(m) = self.monitors.pop() else { break };
+            self.tray_park(m.bar);
             let _ = self.conn.destroy_window(m.bar);
         }
         for (i, r) in rects.into_iter().enumerate() {
@@ -729,6 +746,7 @@ impl Core {
             let y = if self.cfg.bar.top { r.y } else { r.y + r.h - h };
             if self.monitors[i].bar != NONE {
                 if h == 0 {
+                    self.tray_park(self.monitors[i].bar);
                     let _ = self.conn.destroy_window(self.monitors[i].bar);
                     self.monitors[i].bar = NONE;
                 } else {
@@ -771,6 +789,7 @@ impl Core {
             let _ = self.conn.map_window(win);
             self.monitors[i].bar = win;
         }
+        self.tray_sync();
     }
 
     /// Applies the `outputs` config rules (all, or one output's) through RandR.
@@ -2090,6 +2109,9 @@ impl Core {
     // Events
 
     pub fn handle_event(&mut self, ev: Event) {
+        if self.tray_event(&ev) {
+            return;
+        }
         match ev {
             Event::MapRequest(e) => {
                 if let Ok(Ok(a)) = self.conn.get_window_attributes(e.window).map(|c| c.reply())

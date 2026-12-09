@@ -9,6 +9,8 @@ struct Item {
     segs: Vec<Segment>,
     hit: Option<HitTarget>,
     expand: bool,
+    /// The system tray: an empty box the icon windows are placed in.
+    tray: bool,
 }
 
 type Group = Vec<Item>;
@@ -47,6 +49,7 @@ impl Core {
                         segs: vec![seg(ws.name.clone(), Some(fg), bg)],
                         hit: Some(HitTarget::Workspace(i)),
                         expand: false,
+                        tray: false,
                     });
                 }
                 v
@@ -54,25 +57,46 @@ impl Core {
             "layout" => {
                 let l = self.workspaces[m.ws].layout;
                 let sym = self.layouts.get(l).map(|l| l.symbol.clone()).unwrap_or_default();
-                vec![Item { segs: vec![seg(sym, None, None)], hit: Some(HitTarget::Layout), expand: false }]
+                vec![Item {
+                    segs: vec![seg(sym, None, None)],
+                    hit: Some(HitTarget::Layout),
+                    expand: false,
+                    tray: false,
+                }]
             }
             "title" => {
                 let ws = &self.workspaces[m.ws];
                 let f = self.focused.filter(|f| ws.clients.contains(f)).or_else(|| ws.history.last().copied());
                 let t = f.and_then(|f| self.clients.get(&f)).map(|c| c.title.clone()).unwrap_or_default();
-                vec![Item { segs: vec![seg(t, None, None)], hit: Some(HitTarget::Title), expand: section_center }]
+                vec![Item {
+                    segs: vec![seg(t, None, None)],
+                    hit: Some(HitTarget::Title),
+                    expand: section_center,
+                    tray: false,
+                }]
             }
             "radar" => {
                 if !self.tectonic() {
                     return vec![];
                 }
-                vec![Item { segs: self.radar_segments(mi), hit: Some(HitTarget::Radar), expand: false }]
+                vec![Item { segs: self.radar_segments(mi), hit: Some(HitTarget::Radar), expand: false, tray: false }]
+            }
+            "tray" => {
+                if mi != self.tray_monitor() || self.tray_width() == 0 {
+                    return vec![];
+                }
+                vec![Item { segs: vec![], hit: None, expand: false, tray: true }]
             }
             "status" => {
                 if self.status_text.is_empty() {
                     return vec![];
                 }
-                vec![Item { segs: vec![seg(self.status_text.clone(), None, None)], hit: None, expand: false }]
+                vec![Item {
+                    segs: vec![seg(self.status_text.clone(), None, None)],
+                    hit: None,
+                    expand: false,
+                    tray: false,
+                }]
             }
             name => match self.widgets.iter().position(|w| w.name == name) {
                 Some(i) => {
@@ -80,12 +104,13 @@ impl Core {
                     if w.content.iter().all(|s| s.text.is_empty()) {
                         return vec![];
                     }
-                    vec![Item { segs: w.content.clone(), hit: Some(HitTarget::Widget(i)), expand: false }]
+                    vec![Item { segs: w.content.clone(), hit: Some(HitTarget::Widget(i)), expand: false, tray: false }]
                 }
                 None => vec![Item {
                     segs: vec![seg(format!("?{name}"), Some(c.urgent_bg), None)],
                     hit: None,
                     expand: false,
+                    tray: false,
                 }],
             },
         }
@@ -129,6 +154,9 @@ impl Core {
 
     fn item_width(&mut self, it: &Item) -> i32 {
         let p = self.cfg.bar.padding;
+        if it.tray {
+            return self.tray_width() + 2 * p;
+        }
         it.segs.iter().map(|s| self.font.text_width(&s.text)).sum::<i32>() + 2 * p
     }
 
@@ -168,6 +196,7 @@ impl Core {
                 segs: vec![seg(msg.clone(), Some(colors.accent_fg), Some(colors.accent_bg))],
                 hit: None,
                 expand: true,
+                tray: false,
             }]];
         }
         if let Some((msg, _)) = &self.error {
@@ -176,6 +205,7 @@ impl Core {
                 segs: vec![seg(msg, Some(colors.urgent_fg), Some(colors.urgent_bg))],
                 hit: None,
                 expand: true,
+                tray: false,
             }]];
         }
 
@@ -210,6 +240,7 @@ impl Core {
 
         let mut canvas = Canvas::new(w, h, colors.bar_bg);
         let mut hits = vec![];
+        let mut tray_x = None;
         let starts = [0, center_x, right_start];
         for si in 0..3 {
             let mut x = starts[si];
@@ -234,7 +265,9 @@ impl Core {
                         canvas.fill(x + iw - pad, 0, pad, h as i32, bg);
                     }
                     let mut tx = x + pad;
-                    if it.expand {
+                    if it.tray {
+                        tray_x = Some(tx);
+                    } else if it.expand {
                         let text: String = it.segs.iter().map(|s| s.text.as_str()).collect();
                         let t = self.font.truncate(&text, content_w);
                         let tw = self.font.text_width(&t);
@@ -263,6 +296,10 @@ impl Core {
         let m = &mut self.monitors[mi];
         m.hits = hits;
         canvas.put(&self.conn, m.bar, self.gc, self.depth);
+        if mi == self.tray_monitor() {
+            // off the bar when the tray widget isn't shown
+            self.tray_place(tray_x.unwrap_or(w as i32 + 10));
+        }
     }
 
     pub fn bar_click(&mut self, mi: usize, x: i32, button: u8) {

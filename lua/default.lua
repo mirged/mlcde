@@ -68,7 +68,9 @@ de.config {
     padding = 8,
     left = tectonic and { "radar" } or { "workspaces", "layout" },  -- radar: camera + where windows are
     center = { "title" },
-    right = { "status", "volume", "cpu", "mem", "battery", "clock" },
+    right = { "status", "tray", "volume", "cpu", "mem", "battery", "clock" },  -- tray: app icons
+    tray_monitor = 1,             -- which monitor's bar shows the tray
+    tray_icon_size = 0,           -- 0 = bar height - 4
     separator = "",
     hide_empty_workspaces = false,
   },

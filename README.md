@@ -19,6 +19,12 @@ It includes:
   `layout`, `title`, `status`, and the tectonic `radar`:
   `cam (1240, -320) · 3 here / 6 away ↖1 →3 ↓2`) or written in Lua, and can have timers, colors
   and click handlers.
+- **A system tray** (the `tray` widget) for nm-applet, Nextcloud, Steam,
+  Discord and other apps that dock an icon (XEmbed). It shows on one
+  monitor's bar (`bar.tray_monitor`). If another tray such as stalonetray is
+  already running, mlcde leaves it alone; leave `tray` out of the bar to not
+  start one. Apps that only speak StatusNotifierItem (D-Bus) need a bridge
+  such as `snixembed` for now.
 - **A zoom-out view** (Mod+o, Mod+scroll, pinch): the whole desktop at a
   glance with live window thumbnails, where you can drag windows around
   (neighbours make room), resize, multi-select, send windows to districts,
@@ -512,9 +518,9 @@ because it asks an already-running server on the session bus to make the window.
 
 ## Not yet implemented
 
-There's no system tray (use `stalonetray` or polybar as a dock), no
-compositor (run `picom`), no wallpaper images (use `feh`/`xwallpaper`), and no
-Wayland support.
+There's no StatusNotifierItem host (run `snixembed` for apps that only do
+SNI), no compositor (run `picom`), no wallpaper images (use
+`feh`/`xwallpaper`), and no Wayland support.
 
 ## License
 
