@@ -357,7 +357,7 @@ pub fn run(config: Option<PathBuf>) -> Result<(), String> {
         std::env::set_var("XDG_SESSION_TYPE", "x11");
     }
 
-    let ipc = Ipc::bind().map_err(|e| format!("ipc: {e}"))?;
+    let mut ipc = Ipc::bind().map_err(|e| format!("ipc: {e}"))?;
     unsafe { std::env::set_var("MLCDE_SOCKET", &ipc.path) };
 
     let lua = Lua::new();
@@ -437,18 +437,26 @@ pub fn run(config: Option<PathBuf>) -> Result<(), String> {
             pending.push(ev);
             continue;
         }
-        let timeout = core.borrow().next_timeout();
+        let timeout = {
+            let t = core.borrow().next_timeout();
+            let ipc_t = ipc.deadline().map(|d| d.saturating_duration_since(std::time::Instant::now()));
+            match (t, ipc_t) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            }
+        };
         let shots_fd = core.borrow().shots.fd();
-        let mut fds = [
-            libc::pollfd { fd: xfd, events: libc::POLLIN, revents: 0 },
-            libc::pollfd { fd: ipc.fd(), events: libc::POLLIN, revents: 0 },
-            libc::pollfd { fd: shots_fd, events: libc::POLLIN, revents: 0 },
-        ];
+        let ipc_fds = ipc.poll_fds();
+        let mut fds: Vec<libc::pollfd> = [xfd, shots_fd]
+            .into_iter()
+            .chain(ipc_fds)
+            .map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 })
+            .collect();
         poll_fds(&mut fds, timeout);
-        if fds[1].revents & libc::POLLIN != 0 {
+        if fds[2..].iter().any(|f| f.revents != 0) || ipc.deadline().is_some() {
             ipc.handle(&lua, &core);
         }
-        if fds[2].revents & libc::POLLIN != 0 {
+        if fds[1].revents & libc::POLLIN != 0 {
             core.borrow_mut().shots_finish();
         }
     }
