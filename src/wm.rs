@@ -512,6 +512,7 @@ impl Core {
         if let Ok(s) = crate::outputs::query(&self.conn, self.root) {
             self.output_conn = s.outputs.iter().map(|o| (o.id, o.connected)).collect();
         }
+        self.apply_output_rules(None);
         if let Some(bg) = self.cfg.background {
             let _ =
                 self.conn.change_window_attributes(self.root, &ChangeWindowAttributesAux::new().background_pixel(bg));
@@ -701,6 +702,33 @@ impl Core {
                 self.conn.change_property8(PropMode::REPLACE, win, AtomEnum::WM_NAME, AtomEnum::STRING, b"mlcde-bar");
             let _ = self.conn.map_window(win);
             self.monitors[i].bar = win;
+        }
+    }
+
+    /// Applies the `outputs` config rules (all, or one output's) through RandR.
+    pub fn apply_output_rules(&mut self, only: Option<&str>) {
+        if self.cfg.outputs.is_empty() {
+            return;
+        }
+        let r = (|| {
+            let s = crate::outputs::query(&self.conn, self.root)?;
+            let wants = crate::outputs::resolve_rules(&s, &self.cfg.outputs, only);
+            if wants.is_empty() {
+                return Ok(false);
+            }
+            let p = crate::outputs::plan(&s, &wants)?;
+            if p.is_empty() {
+                return Ok(false);
+            }
+            crate::outputs::apply(&self.conn, self.root, &s, &p).map(|_| true)
+        })();
+        match r {
+            Ok(true) => {
+                crate::log::info!("wm", "applied the outputs config{}", only.map(|n| format!(" for {n}")).unwrap_or_default());
+                self.update_monitors();
+            }
+            Ok(false) => {}
+            Err(e) => self.report_error(format!("outputs: {e}")),
         }
     }
 
@@ -1946,6 +1974,9 @@ impl Core {
                         self.conn.randr_get_output_info(oc.output, oc.config_timestamp).map(|c| c.reply())
                 {
                     let name = String::from_utf8_lossy(&info.name).to_string();
+                    if connected {
+                        self.apply_output_rules(Some(&name));
+                    }
                     let state = if connected { "connected" } else { "disconnected" };
                     self.emit("output", vec![Arg::Str(name), Arg::Str(state.into())]);
                 }

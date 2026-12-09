@@ -135,6 +135,8 @@ pub struct Config {
     pub fonts: Vec<String>,
     pub font_size: f32,
     pub background: Option<u32>,
+    /// Monitor rules applied at startup and on hotplug (`outputs = {...}`).
+    pub outputs: Vec<crate::outputs::Rule>,
     pub colors: Colors,
     pub bar: BarConfig,
 }
@@ -173,6 +175,7 @@ impl Default for Config {
             fonts: vec!["sans".into()],
             font_size: 14.0,
             background: Some(0x1e1e2e),
+            outputs: vec![],
             colors: Colors {
                 border_normal: 0x45475a,
                 border_focus: 0x89b4fa,
@@ -237,6 +240,7 @@ fn string_list(v: Value) -> mlua::Result<Vec<String>> {
 /// Which parts of the running WM need refreshing after a config change.
 #[derive(Default)]
 pub struct Changes {
+    pub outputs: bool,
     pub font: bool,
     pub workspaces: bool,
     pub regrab: bool,
@@ -308,6 +312,10 @@ impl Config {
                         Value::Nil | Value::Boolean(false) => None,
                         v => Some(color(v).map_err(err)?),
                     }
+                }
+                "outputs" => {
+                    self.outputs = parse_output_rules(&table(v).map_err(err)?)?;
+                    ch.outputs = true;
                 }
                 "colors" => self.apply_colors(&table(v).map_err(err)?)?,
                 "bar" => self.apply_bar(&table(v).map_err(err)?)?,
@@ -547,6 +555,44 @@ impl Config {
         }
         Ok(())
     }
+}
+
+/// `outputs = { ["HDMI-1-0"] = { mode = "auto" | "2560x1440", rate = 240,
+/// right_of = "eDP-1" (or left_of/above/below, or x and y), rotation = "left",
+/// primary = true, enabled = false } }`
+fn parse_output_rules(t: &Table) -> mlua::Result<Vec<crate::outputs::Rule>> {
+    use crate::outputs::{Rule, Side};
+    let mut rules = vec![];
+    for pair in t.pairs::<String, Table>() {
+        let (name, o) = pair.map_err(|e| mlua::Error::runtime(format!("outputs: expected [name] = {{...}}: {e}")))?;
+        let e = |m: String| mlua::Error::runtime(format!("outputs[\"{name}\"]: {m}"));
+        // reuse de.output.set's parser for the common fields
+        let auto = o.get::<Option<String>>("mode")?.is_some_and(|m| m == "auto");
+        let spec = o.clone();
+        if auto {
+            spec.set("mode", Value::Nil)?;
+        }
+        spec.set("name", name.clone())?;
+        let mut place = None;
+        for (k, side) in [("right_of", Side::RightOf), ("left_of", Side::LeftOf), ("above", Side::Above), ("below", Side::Below)] {
+            if let Some(other) = o.get::<Option<String>>(k)? {
+                if place.is_some() {
+                    return Err(e("give only one of right_of, left_of, above, below".into()));
+                }
+                place = Some((side, other));
+                spec.set(k, Value::Nil)?;
+            }
+        }
+        for (k, _) in spec.pairs::<String, Value>().flatten() {
+            if !["name", "mode", "w", "h", "rate", "x", "y", "rotation", "primary", "enabled"].contains(&k.as_str()) {
+                return Err(e(format!("unknown option '{k}'")));
+            }
+        }
+        let want = crate::lua_api::parse_want(&spec).map_err(|x| e(x.to_string()))?;
+        rules.push(Rule { want, place });
+    }
+    rules.sort_by(|a, b| a.want.name.cmp(&b.want.name));
+    Ok(rules)
 }
 
 fn num(v: Value) -> mlua::Result<f64> {

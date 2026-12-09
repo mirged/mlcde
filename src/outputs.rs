@@ -82,6 +82,67 @@ pub struct Want {
     pub primary: Option<bool>,
 }
 
+/// Where a configured output goes relative to another one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    RightOf,
+    LeftOf,
+    Above,
+    Below,
+}
+
+/// One entry of `de.config{ outputs = { [name] = {...} } }` (issue #9),
+/// applied at startup and whenever that output is connected.
+#[derive(Clone, Debug)]
+pub struct Rule {
+    pub want: Want,
+    pub place: Option<(Side, String)>,
+}
+
+/// The output's size in screen pixels if `want` were applied.
+fn planned_size(o: &OutputState, want: &Want) -> Option<(i32, i32)> {
+    let (w, h) = want
+        .size
+        .or_else(|| o.mode_desc().map(|m| (m.w, m.h)))
+        .or_else(|| o.preferred.and_then(|p| o.modes.iter().find(|m| m.id == p)).map(|m| (m.w, m.h)))
+        .or_else(|| o.modes.first().map(|m| (m.w, m.h)))?;
+    let rot = want.rotation.unwrap_or(if o.enabled() { o.rotation } else { 1 });
+    let sideways = rot & (2 | 8) != 0; // left or right
+    Some(if sideways { (h as i32, w as i32) } else { (w as i32, h as i32) })
+}
+
+/// Turns the rules for connected outputs into concrete wants, resolving
+/// `right_of` & co. against the other output's current geometry. Rules for
+/// outputs that aren't connected are skipped; `only` limits it to one output.
+pub fn resolve_rules(snap: &Snapshot, rules: &[Rule], only: Option<&str>) -> Vec<Want> {
+    let mut out = vec![];
+    for r in rules {
+        if only.is_some_and(|n| n != r.want.name) {
+            continue;
+        }
+        let Some(o) = snap.outputs.iter().find(|o| o.name == r.want.name && o.connected) else { continue };
+        let mut want = r.want.clone();
+        if want.enabled.is_none() {
+            want.enabled = Some(true);
+        }
+        if let Some((side, other)) = &r.place
+            && want.enabled == Some(true)
+            && let Some(ref_o) = snap.outputs.iter().find(|x| &x.name == other && x.enabled())
+            && let (Some(me), Some(m)) = (planned_size(o, &want), ref_o.mode_desc())
+        {
+            let rs = (ref_o.rotation & (2 | 8) != 0).then_some((m.h as i32, m.w as i32)).unwrap_or((m.w as i32, m.h as i32));
+            want.pos = Some(match side {
+                Side::RightOf => (ref_o.x + rs.0, ref_o.y),
+                Side::LeftOf => (ref_o.x - me.0, ref_o.y),
+                Side::Below => (ref_o.x, ref_o.y + rs.1),
+                Side::Above => (ref_o.x, ref_o.y - me.1),
+            });
+        }
+        out.push(want);
+    }
+    out
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct CrtcSet {
     pub crtc: Crtc,
@@ -467,6 +528,27 @@ mod tests {
             screen: (1920, 1080),
             size_range: (320, 200, 16384, 16384),
         }
+    }
+
+    #[test]
+    fn rules_resolve_relative_placement() {
+        let s = laptop_plus_external();
+        let rule = |side| Rule {
+            want: Want { name: "DP-1".into(), rate: Some(240.0), ..Default::default() },
+            place: Some((side, "eDP-1".to_string())),
+        };
+        // mode "auto": the preferred size, 2560x1440
+        let w = resolve_rules(&s, &[rule(Side::RightOf)], None);
+        assert_eq!((w[0].enabled, w[0].pos), (Some(true), Some((1920, 0))));
+        assert_eq!(resolve_rules(&s, &[rule(Side::LeftOf)], None)[0].pos, Some((-2560, 0)));
+        assert_eq!(resolve_rules(&s, &[rule(Side::Below)], None)[0].pos, Some((0, 1080)));
+        assert_eq!(resolve_rules(&s, &[rule(Side::Above)], None)[0].pos, Some((0, -1440)));
+        let p = plan(&s, &resolve_rules(&s, &[rule(Side::LeftOf)], None)).unwrap();
+        assert_eq!(p.screen, Some((1920 + 2560, 1440)), "normalized to 0,0: {p:?}");
+        // only connected outputs, and `only` filters
+        let gone = Rule { want: Want { name: "HDMI-1".into(), ..Default::default() }, place: None };
+        assert!(resolve_rules(&s, &[gone], None).is_empty());
+        assert!(resolve_rules(&s, &[rule(Side::RightOf)], Some("eDP-1")).is_empty());
     }
 
     #[test]

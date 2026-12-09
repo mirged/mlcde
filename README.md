@@ -318,6 +318,10 @@ off so no window is left on a screen nobody sees. Set
 de.output.list()   -- { name, connected, enabled, primary, x, y, w, h, rate, rotation, modes = {...} }
 de.output.set{ name = "DP-1", mode = "2560x1440", rate = 240, x = 1920, y = 0, primary = true }
 de.output.apply{ { name = "eDP-1", enabled = false }, { name = "DP-1", enabled = true } }
+-- In init.lua: applied at startup and whenever that monitor is plugged in.
+de.config{ outputs = { ["HDMI-1-0"] = { mode = "auto", rate = 240, right_of = "eDP-1" } } }
+--   mode = "auto" | "WxH", rate, right_of | left_of | above | below | x, y, rotation, primary, enabled
+de.on("output", function(name, state) end)   -- state: "connected" | "disconnected"
 de.input.list()    -- { id, name, type = "pointer"|"touchpad"|"keyboard", settings = { speed, tap, ... } }
 de.input.set{ device = "Logitech USB Optical Mouse", speed = 0.3, accel_profile = "flat", natural_scroll = true }
 de.audio.sinks() sources() apps() default(kind) set_default(kind, name)

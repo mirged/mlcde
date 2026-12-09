@@ -598,7 +598,7 @@ fn output_table(lua: &Lua, o: &crate::outputs::OutputState) -> mlua::Result<Tabl
     Ok(t)
 }
 
-fn parse_want(t: &Table) -> mlua::Result<crate::outputs::Want> {
+pub fn parse_want(t: &Table) -> mlua::Result<crate::outputs::Want> {
     let name: String = t.get("name").map_err(|_| rt("output: 'name' is required"))?;
     let mut size: Option<(u32, u32)> = match (t.get::<Option<u32>>("w")?, t.get::<Option<u32>>("h")?) {
         (Some(w), Some(h)) => Some((w, h)),
@@ -746,6 +746,9 @@ pub fn install(lua: &Lua, core: &Shared, is_restart: bool) -> mlua::Result<()> {
             }
             if c.started && ch.mode {
                 c.switch_mode();
+            }
+            if c.started && ch.outputs {
+                c.apply_output_rules(None);
             }
             if c.started {
                 c.sync_telemetry();
