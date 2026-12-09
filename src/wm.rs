@@ -131,6 +131,9 @@ pub struct Client {
     pub floating: bool,
     pub fullscreen: bool,
     pub urgent: bool,
+    /// `_NET_WM_STATE` atoms, written back whole whenever one changes (so
+    /// states the client set itself aren't erased).
+    pub net_state: Vec<Atom>,
     pub fixed: bool,
     pub never_focus: bool,
     pub can_delete: bool,
@@ -314,7 +317,7 @@ struct WinInfo {
     urgent: bool,
     protocols: Vec<Atom>,
     saved: Option<Saved>,
-    fullscreen: bool,
+    net_state: Vec<Atom>,
 }
 
 /// Per-window state kept in `_MLCDE_STATE` so restarts keep everything in place.
@@ -795,7 +798,7 @@ impl Core {
             urgent,
             protocols: self.prop32(win, self.atoms.WM_PROTOCOLS, 16),
             saved,
-            fullscreen: state.contains(&self.atoms._NET_WM_STATE_FULLSCREEN),
+            net_state: state,
         })
     }
 
@@ -1010,7 +1013,8 @@ impl Core {
             float_geom: fg,
             floating,
             fullscreen: false,
-            urgent: info.urgent,
+            urgent: false,
+            net_state: info.net_state.clone(),
             fixed: info.fixed,
             never_focus: info.never_focus,
             can_delete: info.protocols.contains(&self.atoms.WM_DELETE_WINDOW),
@@ -1054,8 +1058,11 @@ impl Core {
         self.save_state(&self.clients[&win]);
         self.grab_buttons(win, false);
         self.update_client_list();
-        if info.fullscreen {
+        if info.net_state.contains(&self.atoms._NET_WM_STATE_FULLSCREEN) {
             self.set_fullscreen(win, true);
+        }
+        if info.urgent || info.net_state.contains(&self.atoms._NET_WM_STATE_DEMANDS_ATTENTION) {
+            self.set_urgent(win, true);
         }
         self.pending_map.push(win);
         self.pending_focus = Some(win);
@@ -1227,8 +1234,8 @@ impl Core {
         self.focused = win;
         match win {
             Some(w) => {
-                let Some(c) = self.clients.get_mut(&w) else { return };
-                c.urgent = false;
+                self.set_urgent(w, false);
+                let Some(c) = self.clients.get(&w) else { return };
                 let (ws, never, take) = (c.ws, c.never_focus, c.take_focus);
                 if self.tectonic() {
                     if let Some(mi) = self.world_monitor(w) {
@@ -1438,9 +1445,47 @@ impl Core {
     pub fn set_fullscreen(&mut self, win: Window, fs: bool) {
         let Some(c) = self.clients.get_mut(&win) else { return };
         c.fullscreen = fs;
-        let state: &[u32] = if fs { &[self.atoms._NET_WM_STATE_FULLSCREEN] } else { &[] };
-        let _ = self.conn.change_property32(PropMode::REPLACE, win, self.atoms._NET_WM_STATE, AtomEnum::ATOM, state);
+        self.set_net_state(win, self.atoms._NET_WM_STATE_FULLSCREEN, fs);
         self.dirty_layout = true;
+    }
+
+    /// Adds or removes one `_NET_WM_STATE` atom and writes the whole set back.
+    pub fn set_net_state(&mut self, win: Window, atom: Atom, on: bool) {
+        let Some(c) = self.clients.get_mut(&win) else { return };
+        let has = c.net_state.contains(&atom);
+        if has == on {
+            return;
+        }
+        if on {
+            c.net_state.push(atom);
+        } else {
+            c.net_state.retain(|&a| a != atom);
+        }
+        let _ =
+            self.conn.change_property32(PropMode::REPLACE, win, self.atoms._NET_WM_STATE, AtomEnum::ATOM, &c.net_state);
+    }
+
+    /// The one place urgency changes, whether it comes from WM_HINTS or
+    /// `_NET_WM_STATE_DEMANDS_ATTENTION`: border colour, bar, the
+    /// `urgent` hook, and the state property. The focused window is never urgent.
+    pub fn set_urgent(&mut self, win: Window, urgent: bool) {
+        let urgent = urgent && self.focused != Some(win);
+        let Some(c) = self.clients.get_mut(&win) else { return };
+        let changed = c.urgent != urgent;
+        c.urgent = urgent;
+        self.set_net_state(win, self.atoms._NET_WM_STATE_DEMANDS_ATTENTION, urgent);
+        if !changed {
+            return;
+        }
+        if self.focused != Some(win) {
+            let col = if urgent { self.cfg.colors.border_urgent } else { self.cfg.colors.border_normal };
+            let _ =
+                self.conn.change_window_attributes(win, &ChangeWindowAttributesAux::new().border_pixel(col | 0xff00_0000));
+        }
+        self.dirty_bar = true;
+        if urgent {
+            self.emit("urgent", vec![Arg::Client(win)]);
+        }
     }
 
     // ------------------------------------------------------------------
@@ -2081,17 +2126,12 @@ impl Core {
             let wmh = self.prop32(e.window, self.atoms.WM_HINTS, 9);
             let urgent = !wmh.is_empty() && wmh[0] & 256 != 0;
             let never = wmh.len() >= 2 && wmh[0] & 1 != 0 && wmh[1] == 0;
-            let focused = self.focused == Some(e.window);
             let Some(c) = self.clients.get_mut(&e.window) else { return };
             c.never_focus = never;
-            if urgent && !focused && !c.urgent {
-                c.urgent = true;
-                let _ = self.conn.change_window_attributes(
-                    e.window,
-                    &ChangeWindowAttributesAux::new().border_pixel(self.cfg.colors.border_urgent | 0xff00_0000),
-                );
-                self.dirty_bar = true;
-                self.emit("urgent", vec![Arg::Client(e.window)]);
+            // Only the flag being set raises urgency here; the client clearing
+            // it doesn't cancel a _NET_WM_STATE_DEMANDS_ATTENTION request.
+            if urgent {
+                self.set_urgent(e.window, true);
             }
         }
     }
@@ -2100,20 +2140,25 @@ impl Core {
         let d = e.data.as_data32();
         let a = &self.atoms;
         if e.type_ == a._NET_WM_STATE {
-            if d[1] == a._NET_WM_STATE_FULLSCREEN || d[2] == a._NET_WM_STATE_FULLSCREEN {
-                let cur = self.clients.get(&e.window).map(|c| c.fullscreen).unwrap_or(false);
+            // data: [action (0 remove, 1 add, 2 toggle), first atom, second atom, source]
+            let (fs, attention) = (a._NET_WM_STATE_FULLSCREEN, a._NET_WM_STATE_DEMANDS_ATTENTION);
+            for atom in [d[1], d[2]] {
+                if atom == NONE {
+                    continue;
+                }
+                let Some(c) = self.clients.get(&e.window) else { return };
+                let cur = if atom == fs { c.fullscreen } else if atom == attention { c.urgent } else { false };
                 let new = match d[0] {
                     0 => false,
                     1 => true,
-                    _ => !cur,
+                    2 => !cur,
+                    _ => continue,
                 };
-                self.set_fullscreen(e.window, new);
-            } else if d[1] == a._NET_WM_STATE_DEMANDS_ATTENTION
-                && self.focused != Some(e.window)
-                && let Some(c) = self.clients.get_mut(&e.window)
-            {
-                c.urgent = true;
-                self.dirty_bar = true;
+                if atom == fs {
+                    self.set_fullscreen(e.window, new);
+                } else if atom == attention {
+                    self.set_urgent(e.window, new);
+                }
             }
         } else if e.type_ == a._NET_ACTIVE_WINDOW {
             if let Some(c) = self.clients.get(&e.window) {
