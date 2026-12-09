@@ -399,6 +399,12 @@ de.util.read(cmd) run(cmd) read_file(path) executables() trim(s) shell_quote(s) 
 `require` also searches the config directory, so you can split your config
 into modules.
 
+Lua runs on the WM's main loop. A single call into Lua (a hook, timer, key
+binding, widget update or `mlcde msg`) that runs longer than `lua_timeout`
+seconds (default 2; loading the config gets 10x that) is stopped with an error
+in the bar, so a runaway loop can't freeze the session. `de.config{
+lua_timeout = 0 }` turns the limit off.
+
 ### Scripting from outside
 
 ```sh

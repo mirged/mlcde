@@ -264,6 +264,7 @@ impl Config {
                 "screenshot" => self.apply_screenshot(&table(v).map_err(err)?)?,
                 "compositor" => self.apply_compositor(&table(v).map_err(err)?)?,
                 "log" => apply_log(&table(v).map_err(err)?)?,
+                "lua_timeout" => crate::watchdog::set_limit(num(v).map_err(err)?),
                 "telemetry" => self.telemetry = boolean(v).map_err(err)?,
                 "telemetry_file" => self.telemetry_file = Some(string(v).map_err(err)?),
                 "modkey" => {
@@ -465,6 +466,7 @@ impl Config {
         c.set("vsync", self.compositor.vsync)?;
         c.set("unredirect_fullscreen", self.compositor.unredirect_fullscreen)?;
         t.set("compositor", c)?;
+        t.set("lua_timeout", crate::watchdog::limit())?;
         t.set("telemetry", self.telemetry)?;
         t.set("border_width", self.border_width)?;
         t.set("gap_inner", self.gap_inner)?;

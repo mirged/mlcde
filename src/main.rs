@@ -15,6 +15,7 @@ mod settings;
 mod shot;
 mod telemetry;
 mod thumbs;
+mod watchdog;
 mod wm;
 mod world;
 mod zoom;

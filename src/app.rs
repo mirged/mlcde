@@ -61,6 +61,7 @@ fn report(core: &Shared, what: &str, e: mlua::Error) {
 }
 
 fn run_signal(lua: &Lua, core: &Shared, sig: Signal) {
+    let _watchdog = crate::watchdog::guard();
     match sig {
         Signal::Hook(name, args) => {
             let fns: Vec<Function> = core.borrow().hooks.get(name).cloned().unwrap_or_default();
@@ -180,6 +181,7 @@ fn call_lua_layout(lua: &Lua, core: &Shared, f: &Function, job: &Job, area: Rect
         clients.push(lua_api::client_value(lua, core, w)?)?;
     }
     ctx.set("clients", clients)?;
+    let _watchdog = crate::watchdog::guard();
     let out: Table = f.call(ctx)?;
     out.sequence_values::<Value>().map(|v| v.and_then(lua_api::parse_rect)).collect()
 }
@@ -221,6 +223,8 @@ fn settle(lua: &Lua, core: &Shared) -> bool {
 }
 
 fn load_config(lua: &Lua, core: &Shared, path: &Path) {
+    // Configs may run slow commands at startup (de.util.read): allow more time.
+    let _watchdog = crate::watchdog::guard_scaled(10);
     load_prelude(lua, core);
     if let Some(dir) = path.parent() {
         let _ = lua
@@ -357,6 +361,7 @@ pub fn run(config: Option<PathBuf>) -> Result<(), String> {
     unsafe { std::env::set_var("MLCDE_SOCKET", &ipc.path) };
 
     let lua = Lua::new();
+    crate::watchdog::install(&lua).map_err(|e| e.to_string())?;
     lua_api::install(&lua, &core, is_restart).map_err(|e| e.to_string())?;
     let path = config_path(config);
     load_config(&lua, &core, &path);
@@ -364,6 +369,7 @@ pub fn run(config: Option<PathBuf>) -> Result<(), String> {
     core.borrow_mut().start();
     // Machine-managed settings (settings.lua) go on top of init.lua.
     let startup: mlua::Result<()> = (|| {
+        let _watchdog = crate::watchdog::guard_scaled(10);
         let s: Table = lua.globals().get::<Table>("de")?.get("settings")?;
         s.get::<Function>("_startup")?.call(())
     })();
@@ -480,6 +486,7 @@ pub fn run(config: Option<PathBuf>) -> Result<(), String> {
 }
 
 pub fn eval_lua(lua: &Lua, code: &str) -> String {
+    let _watchdog = crate::watchdog::guard();
     // REPL-like: try as an expression first, then as statements.
     let chunk = lua.load(format!("return {code}")).set_name("=ipc");
     let res = match chunk.into_function() {
