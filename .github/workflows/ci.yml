@@ -24,7 +24,7 @@ jobs:
       - name: Format
         run: cargo fmt --check
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --all-targets --features xtest -- -D warnings
       - name: Clippy (no default features)
         run: cargo clippy --all-targets --no-default-features -- -D warnings
       - name: Test
@@ -39,3 +39,15 @@ jobs:
         with:
           name: mlcde-x86_64-linux
           path: target/release/mlcde
+
+  xvfb:
+    # The window manager against a real X server (tests/xvfb.rs).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Xvfb and fonts
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends xvfb fontconfig fonts-dejavu-core
+      - name: Integration tests
+        run: cargo test --features xtest --test xvfb

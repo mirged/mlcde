@@ -545,7 +545,15 @@ because it asks an already-running server on the session bus to make the window.
 cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 ```
 
-CI (`.github/workflows/ci.yml`) runs the same on every push and pull request,
+Integration tests (`tests/xvfb.rs`) start their own Xvfb and run mlcde in a
+private HOME: windows opening and closing, menus, a mode-switch round trip,
+restart in place, monitors coming and going. They need Xvfb:
+
+```sh
+cargo test --features xtest --test xvfb
+```
+
+CI (`.github/workflows/ci.yml`) runs all of this on every push and pull request,
 plus clippy without default features and a release build whose size goes in
 the job summary.
 

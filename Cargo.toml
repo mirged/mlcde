@@ -24,6 +24,11 @@ default = ["shaping"]
 # emoji sequences); about 0.8 MB. Without it, text is drawn glyph by glyph
 # (bidi reordering, font fallback and colour emoji still work).
 shaping = ["dep:rustybuzz"]
+# Runs the Xvfb integration tests in tests/xvfb.rs (they need Xvfb).
+xtest = []
+
+[dev-dependencies]
+x11rb = { version = "0.14.0", features = ["randr", "xtest"] }
 
 [profile.release]
 opt-level = 3
