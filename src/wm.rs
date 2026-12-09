@@ -1084,6 +1084,18 @@ impl Core {
         self.dirty_layout = true;
     }
 
+    /// ICCCM 4.1.4 / EWMH: a withdrawn window gets WM_STATE = WithdrawnState,
+    /// and loses the properties the WM maintains, so clients, pagers and a
+    /// WM started later can tell it was withdrawn rather than hidden.
+    fn withdraw(&self, win: Window) {
+        let _ =
+            self.conn.change_property32(PropMode::REPLACE, win, self.atoms.WM_STATE, self.atoms.WM_STATE, &[0, NONE]);
+        // (_MLCDE_STATE stays: a window that is shown again goes back where it was.)
+        for a in [self.atoms._NET_WM_STATE, self.atoms._NET_WM_DESKTOP] {
+            let _ = self.conn.delete_property(win, a);
+        }
+    }
+
     pub fn unmanage(&mut self, win: Window) {
         if self.docks.remove(&win).is_some() {
             self.dirty_layout = true;
@@ -1724,7 +1736,16 @@ impl Core {
                 }
             }
             Event::ConfigureRequest(e) => self.on_configure_request(e),
-            Event::UnmapNotify(e) => self.unmanage(e.window),
+            // mlcde never unmaps clients itself (hidden windows are parked
+            // offscreen, see apply_arrangement / #8), so every UnmapNotify
+            // means the client withdrew the window. If that ever changes,
+            // count the unmaps we cause and skip them here.
+            Event::UnmapNotify(e) => {
+                if self.clients.contains_key(&e.window) {
+                    self.withdraw(e.window);
+                }
+                self.unmanage(e.window)
+            }
             Event::DestroyNotify(e) => self.unmanage(e.window),
             Event::EnterNotify(e) => {
                 // While the camera or plates glide, the pointer "crosses" windows without
