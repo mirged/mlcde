@@ -111,6 +111,16 @@ pub struct ScreenshotConfig {
     pub clipboard: bool,
 }
 
+/// `idle = { lock_after = secs, dpms_after = secs, locker = "cmd" }` (issue #10).
+/// Applied by `de.power._apply_idle` (lua/settings.lua); 0 = never.
+#[derive(Clone, Debug, Default)]
+pub struct IdleConfig {
+    pub lock_after: u32,
+    pub dpms_after: u32,
+    /// None: the first installed locker (see `de.power.locker()`).
+    pub locker: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub mode: Mode,
@@ -118,6 +128,7 @@ pub struct Config {
     pub zoom: ZoomConfig,
     pub screenshot: ScreenshotConfig,
     pub compositor: CompositorConfig,
+    pub idle: IdleConfig,
     pub telemetry: bool,
     pub telemetry_file: Option<String>,
     pub modkey: u16,
@@ -158,6 +169,7 @@ impl Default for Config {
             zoom: ZoomConfig { thumbnails: true, min_scale: 0.05, step: 1.25, animation_ms: 150, refresh_ms: 1000 },
             screenshot: ScreenshotConfig { dir: None, save: true, clipboard: true },
             compositor: CompositorConfig { backend: Backend::None, vsync: true, unredirect_fullscreen: true },
+            idle: IdleConfig::default(),
             telemetry: false,
             telemetry_file: None,
             modkey: keys::MOD4,
@@ -240,6 +252,7 @@ fn string_list(v: Value) -> mlua::Result<Vec<String>> {
 /// Which parts of the running WM need refreshing after a config change.
 #[derive(Default)]
 pub struct Changes {
+    pub idle: bool,
     pub outputs: bool,
     pub font: bool,
     pub workspaces: bool,
@@ -312,6 +325,10 @@ impl Config {
                         Value::Nil | Value::Boolean(false) => None,
                         v => Some(color(v).map_err(err)?),
                     }
+                }
+                "idle" => {
+                    self.apply_idle(&table(v).map_err(err)?)?;
+                    ch.idle = true;
                 }
                 "outputs" => {
                     self.outputs = parse_output_rules(&table(v).map_err(err)?)?;
@@ -401,6 +418,26 @@ impl Config {
         Ok(())
     }
 
+    fn apply_idle(&mut self, t: &Table) -> mlua::Result<()> {
+        let c = &mut self.idle;
+        for pair in t.pairs::<String, Value>() {
+            let (k, v) = pair?;
+            let err = |e: mlua::Error| mlua::Error::runtime(format!("idle.{k}: {e}"));
+            match k.as_str() {
+                "lock_after" => c.lock_after = num(v).map_err(err)?.max(0.0) as u32,
+                "dpms_after" => c.dpms_after = num(v).map_err(err)?.max(0.0) as u32,
+                "locker" => {
+                    c.locker = match v {
+                        Value::Nil | Value::Boolean(false) => None,
+                        v => Some(string(v).map_err(err)?).filter(|s| !s.trim().is_empty()),
+                    }
+                }
+                _ => return Err(mlua::Error::runtime(format!("unknown idle option '{k}'"))),
+            }
+        }
+        Ok(())
+    }
+
     fn apply_screenshot(&mut self, t: &Table) -> mlua::Result<()> {
         let s = &mut self.screenshot;
         for pair in t.pairs::<String, Value>() {
@@ -474,6 +511,11 @@ impl Config {
         c.set("vsync", self.compositor.vsync)?;
         c.set("unredirect_fullscreen", self.compositor.unredirect_fullscreen)?;
         t.set("compositor", c)?;
+        let i = lua.create_table()?;
+        i.set("lock_after", self.idle.lock_after)?;
+        i.set("dpms_after", self.idle.dpms_after)?;
+        i.set("locker", self.idle.locker.clone())?;
+        t.set("idle", i)?;
         t.set("lua_timeout", crate::watchdog::limit())?;
         t.set("telemetry", self.telemetry)?;
         t.set("border_width", self.border_width)?;

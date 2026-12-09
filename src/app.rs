@@ -46,6 +46,7 @@ fn args_to_lua(lua: &Lua, core: &Shared, args: Vec<Arg>) -> mlua::Result<MultiVa
             Arg::Int(i) => Value::Integer(i),
             Arg::Num(n) => Value::Number(n),
             Arg::Str(s) => Value::String(lua.create_string(&s)?),
+            Arg::Bool(b) => Value::Boolean(b),
             Arg::Nil => Value::Nil,
         });
     }

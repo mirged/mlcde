@@ -13,10 +13,30 @@ use crate::config::parse_color;
 use crate::keys;
 use crate::layout::Rect;
 use crate::wm::{
-    ButtonAction, ButtonBinding, Core, KeyBinding, LayoutDef, LayoutKind, Segment, Signal, TimerAction, Widget,
+    Arg, ButtonAction, ButtonBinding, Core, KeyBinding, LayoutDef, LayoutKind, Segment, Signal, TimerAction, Widget,
 };
 
 pub type Shared = Rc<RefCell<Core>>;
+
+/// The events `de.on` accepts (and `de.emit` can raise).
+const EVENTS: &[&str] = &[
+    "startup",
+    "manage",
+    "unmanage",
+    "focus",
+    "workspace",
+    "layout",
+    "title",
+    "urgent",
+    "bar_click",
+    "monitors",
+    "camera_move",
+    "geometry_change",
+    "zoom",
+    "output",
+    "input_device",
+    "idle",
+];
 
 fn rt(msg: impl Into<String>) -> mlua::Error {
     mlua::Error::runtime(msg.into())
@@ -733,7 +753,7 @@ pub fn install(lua: &Lua, core: &Shared, is_restart: bool) -> mlua::Result<()> {
 
     de.set(
         "config",
-        func(lua, core, |_, c, t: Table| {
+        func(lua, core, |lua, c, t: Table| {
             let ch = c.cfg.apply(&t)?;
             if ch.workspaces {
                 c.sync_workspaces();
@@ -746,6 +766,17 @@ pub fn install(lua: &Lua, core: &Shared, is_restart: bool) -> mlua::Result<()> {
             }
             if c.started && ch.mode {
                 c.switch_mode();
+            }
+            if ch.idle {
+                // de.power lives in Lua (lua/settings.lua): run it after this call.
+                let f = lua
+                    .globals()
+                    .get::<Table>("de")
+                    .and_then(|de| de.get::<Table>("power"))
+                    .and_then(|p| p.get::<Function>("_apply_idle"));
+                if let Ok(f) = f {
+                    c.signals.push_back(Signal::Call(f, vec![]));
+                }
             }
             if c.started && ch.outputs {
                 c.apply_output_rules(None);
@@ -834,27 +865,35 @@ pub fn install(lua: &Lua, core: &Shared, is_restart: bool) -> mlua::Result<()> {
     de.set(
         "on",
         func(lua, core, |_, c, (name, f): (String, Function)| {
-            const KNOWN: &[&str] = &[
-                "startup",
-                "manage",
-                "unmanage",
-                "focus",
-                "workspace",
-                "layout",
-                "title",
-                "urgent",
-                "bar_click",
-                "monitors",
-                "camera_move",
-                "geometry_change",
-                "zoom",
-                "output",
-                "input_device",
-            ];
-            if !KNOWN.contains(&name.as_str()) {
-                return Err(rt(format!("unknown event '{name}' (known: {})", KNOWN.join(", "))));
+            if !EVENTS.contains(&name.as_str()) {
+                return Err(rt(format!("unknown event '{name}' (known: {})", EVENTS.join(", "))));
             }
             c.hooks.entry(name).or_default().push(f);
+            Ok(())
+        })?,
+    )?;
+    // de.emit(event, ...): runs the event's hooks (after the current call),
+    // for events raised from Lua such as "idle".
+    de.set(
+        "emit",
+        func(lua, core, |_, c, (name, args): (String, Variadic<Value>)| {
+            let Some(&name) = EVENTS.iter().find(|e| **e == name) else {
+                return Err(rt(format!("de.emit: unknown event '{name}'")));
+            };
+            let args = args
+                .iter()
+                .map(|v| match v {
+                    Value::Nil => Ok(Arg::Nil),
+                    Value::Boolean(b) => Ok(Arg::Bool(*b)),
+                    Value::Integer(i) => Ok(Arg::Int(*i)),
+                    Value::Number(n) => Ok(Arg::Num(*n)),
+                    Value::String(s) => Ok(Arg::Str(s.to_str()?.to_string())),
+                    v => client_arg(v)
+                        .map(Arg::Client)
+                        .ok_or_else(|| rt(format!("de.emit: can't pass a {}", v.type_name()))),
+                })
+                .collect::<mlua::Result<Vec<_>>>()?;
+            c.emit(name, args);
             Ok(())
         })?,
     )?;

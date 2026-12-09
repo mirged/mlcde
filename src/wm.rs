@@ -77,6 +77,7 @@ pub enum Arg {
     Int(i64),
     Num(f64),
     Str(String),
+    Bool(bool),
     Nil,
 }
 

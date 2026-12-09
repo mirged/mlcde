@@ -304,7 +304,12 @@ whatever it can do, your init.lua can do too.
 - **Appearance**: font, colors, borders, gaps, bar, tectonic and zoom options,
   applied live.
 - **Power & screen**: blank and turn off the screen after a while, and lock
-  after a while (mlcde watches idle time and runs the lock command).
+  after a while (mlcde watches idle time and runs the lock command; empty
+  means the first installed locker: xsecurelock, i3lock, slock, xlock, or a
+  running light-locker/xscreensaver). The same from init.lua:
+  `de.config{ idle = { lock_after = 600, dpms_after = 900, locker = "i3lock -n" } }`.
+  `Mod+Shift+x` and the session menu's lock use `de.lock()`; if no locker is
+  installed it asks logind and warns that nothing may listen. Suspend locks first.
 
 Changes are applied at once and written to `~/.config/mlcde/settings.lua`
 (machine-managed; your `init.lua` is never touched). mlcde applies that file
@@ -360,8 +365,10 @@ de.key("Mod+Shift+x", fn, "desc")    de.unkey(spec)    de.keys()
 de.button("Mod+1", "move"|"resize"|fn(client), {root=bool})
 de.on(event, fn)   -- startup manage unmanage focus workspace layout title urgent bar_click monitors
                    -- camera_move(x, y) geometry_change(client) zoom(scale) output(name, state)
-                   -- input_device(name, id, kind)
+                   -- input_device(name, id, kind) idle(state)
 de.timer(secs, fn, repeat)  de.every(secs, fn)  de.after(secs, fn)  de.cancel(id)
+de.lock()  de.suspend()   -- lock with the first installed locker (idle = { locker = ... } overrides)
+de.emit(event, ...)     -- run an event's hooks; event "idle" gets "idle" | "active" | "lock"
 de.spawn_read(cmd, fn(stdout, status), {timeout=secs})   -- runs in the background, never blocks
 de.spawn(cmd)  de.spawn_once(cmd)  de.quit()  de.restart()  de.notify(msg)  de.log(...)
 

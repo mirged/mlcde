@@ -34,6 +34,9 @@ de.config {
   -- Records focus changes and WM actions (window ids only, no titles) to
   -- ~/.local/share/mlcde/telemetry.csv; compare the modes with `mlcde telemetry-report`.
   telemetry = true,
+  -- Lock the screen after 10 idle minutes (with the first installed locker:
+  -- xsecurelock, i3lock, slock...), turn it off after 15. 0 = never.
+  idle = { lock_after = 600, dpms_after = 900 },
   modkey = "Mod4",                -- "Mod4" (Super) or "Mod1" (Alt)
   workspaces = { "1", "2", "3", "4", "5", "6", "7", "8", "9" },
   default_layout = "tile",        -- tile bstack monocle grid centered float dwindle columns
@@ -171,6 +174,7 @@ else
   end
 end
 
+key("Mod+Shift+x",       function() de.lock() end, "lock the screen")
 key("Mod+Shift+r",       function() de.restart() end, "reload config (restart in place)")
 key("Mod+Shift+e",       function()
   de.choose("session", {
@@ -178,8 +182,8 @@ key("Mod+Shift+e",       function()
     ["settings"] = function() de.settings.open() end,
     ["switch mode (now " .. de.mode() .. ")"] = de.toggle_mode,
     ["quit mlcde"] = de.quit,
-    ["lock"] = "loginctl lock-session",
-    ["suspend"] = "systemctl suspend",
+    ["lock"] = de.lock,
+    ["suspend"] = de.suspend,             -- locks first
     ["reboot"] = "systemctl reboot",
     ["power off"] = "systemctl poweroff",
   })
