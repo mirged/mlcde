@@ -55,6 +55,9 @@ de.config {
   font_size = 14,                 -- pixels
   background = "#1e1e2e",          -- desktop colour; false: leave the root window alone (feh & co.)
   -- wallpaper = { path = "~/Pictures/wall.jpg", mode = "fill" },  -- PNG/JPEG; fill|fit|stretch|center|tile
+  notifications = {                -- built-in notification daemon (off if dunst & co. already run)
+    enabled = true, timeout = 5, width = 360, position = "top_right", max_visible = 5,
+  },
   colors = {
     border_normal = "#45475a", border_focus = "#89b4fa", border_urgent = "#f38ba8",
     bar_bg = "#181825", bar_fg = "#cdd6f4", dim_fg = "#6c7086",
@@ -98,6 +101,8 @@ key("Mod+Shift+q",       function() local c = de.focused(); if c then c:close() 
 key("Mod+Shift+space",   function() local c = de.focused(); if c then c:toggle_floating() end end, "toggle floating")
 key("Mod+f",             function() local c = de.focused(); if c then c:toggle_fullscreen() end end, "toggle fullscreen")
 key("Mod+Shift+b",       function() de.bar.toggle() end, "toggle bar")
+key("Mod+Shift+n",       function() de.notifications.menu() end, "notification history")
+key("Mod+Ctrl+n",        function() de.notifications.dismiss() end, "dismiss notifications")
 -- Settings: sound, mouse & touchpad, monitors, keyboard, appearance, power
 -- (saved to ~/.config/mlcde/settings.lua, applied at every login).
 key("Mod+Shift+s",       function() de.settings.open() end, "settings")

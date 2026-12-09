@@ -36,6 +36,7 @@ const EVENTS: &[&str] = &[
     "output",
     "input_device",
     "idle",
+    "notification",
 ];
 
 fn rt(msg: impl Into<String>) -> mlua::Error {
@@ -657,6 +658,50 @@ pub fn parse_want(t: &Table) -> mlua::Result<crate::outputs::Want> {
 
 /// `de.output` (RandR), `de.input` (XInput2), `de.get_config`.
 fn install_system(lua: &Lua, core: &Shared, de: &Table) -> mlua::Result<()> {
+    // Notifications (#24). de.on("notification", fn(app, summary, body, urgency, id))
+    // runs before a popup is shown; de.notifications.dismiss(id) there suppresses it.
+    let nt = lua.create_table()?;
+    nt.set(
+        "dismiss",
+        func(lua, core, |_, c, id: Option<u32>| {
+            c.notify_dismiss(id);
+            Ok(())
+        })?,
+    )?;
+    let note_table = |lua: &Lua, n: &crate::notify::Note| -> mlua::Result<Table> {
+        let t = lua.create_table()?;
+        t.set("id", n.id)?;
+        t.set("app", n.app.as_str())?;
+        t.set("summary", n.summary.as_str())?;
+        t.set("body", n.body.as_str())?;
+        t.set("urgency", ["low", "normal", "critical"][n.urgency as usize])?;
+        let secs = n.at.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        t.set("time", secs)?;
+        Ok(t)
+    };
+    nt.set(
+        "history",
+        func(lua, core, move |lua, c, ()| {
+            let t = lua.create_table()?;
+            for n in &c.notes.history {
+                t.push(note_table(lua, n)?)?;
+            }
+            Ok(t)
+        })?,
+    )?;
+    nt.set(
+        "shown",
+        func(lua, core, move |lua, c, ()| {
+            let t = lua.create_table()?;
+            for p in &c.notes.popups {
+                t.push(note_table(lua, &p.note)?)?;
+            }
+            Ok(t)
+        })?,
+    )?;
+    nt.set("serving", func(lua, core, |_, c, ()| Ok(c.notify_serving()))?)?;
+    de.set("notifications", nt)?;
+
     de.set("get_config", func(lua, core, |lua, c, ()| c.cfg.to_lua(lua))?)?;
 
     let out = lua.create_table()?;
@@ -784,6 +829,7 @@ pub fn install(lua: &Lua, core: &Shared, is_restart: bool) -> mlua::Result<()> {
             }
             if c.started {
                 c.sync_telemetry();
+                c.notify_sync();
                 // live reconfiguration
                 c.update_monitors();
                 let f = c.focused;

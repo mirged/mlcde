@@ -203,6 +203,25 @@ function de.launcher(opts)
   }
 end
 
+--- Recent notifications, newest first; choosing one shows it in the bar.
+function de.notifications.menu()
+  local items, list = {}, de.notifications.history()
+  for i, n in ipairs(list) do
+    local body = n.body:gsub("%s+", " ")
+    items[i] = os.date("%H:%M", n.time) .. "  " .. (n.app ~= "" and n.app .. ": " or "") .. n.summary
+      .. (body ~= "" and "  — " .. body or "")
+  end
+  if #items == 0 then return de.notify("no notifications yet") end
+  de.menu {
+    prompt = "notifications",
+    items = items,
+    on_select = function(_, i)
+      local n = i and list[i]
+      if n then de.notify(n.summary .. (n.body ~= "" and ": " .. n.body or "")) end
+    end,
+  }
+end
+
 local function center(g) return g.x + g.w / 2, g.y + g.h / 2 end
 
 local ARROWS = { "→", "↘", "↓", "↙", "←", "↖", "↑", "↗" }

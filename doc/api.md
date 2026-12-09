@@ -26,6 +26,7 @@ for anything slow.
 - [Menus](#menus)
 - [Screenshots](#screenshots)
 - [Settings: de.audio, de.output, de.input, de.keyboard, de.power, de.settings](#settings)
+- [de.notifications](#denotifications)
 - [de.compositor](#decompositor)
 - [Logging: de.log, de.debug](#logging)
 - [de.util](#deutil)
@@ -116,6 +117,7 @@ de.button("Mod+3", "resize")
 | `input_device` | name, id, kind |
 | `idle` | `"idle"`, `"active"` or `"lock"` |
 | `screenshot` | path, width, height |
+| `notification` | app, summary, body, urgency (`"low"`/`"normal"`/`"critical"`), id: before its popup shows |
 
 ```lua
 de.on("manage", function(c)
@@ -341,6 +343,27 @@ The same is scriptable:
 de.key("XF86AudioRaiseVolume", function() de.audio.change(5) end)
 de.key("XF86AudioMute", de.audio.toggle_mute)
 de.input.set { device = "Logitech USB Optical Mouse", accel_profile = "flat" }
+```
+
+## de.notifications
+
+mlcde serves `org.freedesktop.Notifications` (what `notify-send`, browsers
+and chat apps use) unless another daemon already does, and shows popups in a
+corner of the focused monitor. Left click runs the default action and closes
+a popup, any other button just closes it. Options: `de.config{ notifications
+= { enabled=, timeout=, width=, position=, max_visible= } }`.
+
+`dismiss(id?)` (all without an id), `history()` and `shown()` (lists of
+`{ id, app, summary, body, urgency, time }`), `serving()`, `menu()`
+(Mod+Shift+n). A hook can filter or route:
+
+```lua
+de.on("notification", function(app, summary, body, urgency, id)
+  if app == "Spotify" then
+    de.notifications.dismiss(id)        -- no popup
+    de.bar.set("music", summary)
+  end
+end)
 ```
 
 ## de.compositor

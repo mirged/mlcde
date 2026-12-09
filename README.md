@@ -37,6 +37,10 @@ It includes:
   `settings.lua`, re-applied at login and when you plug a monitor or device
   in, and scriptable through `de.output`, `de.input`, `de.audio`,
   `de.keyboard` and `de.power`. See [Settings](#settings).
+- **Notifications**: a built-in `org.freedesktop.Notifications` daemon
+  (popups in a corner, history on Mod+Shift+n, a Lua hook to filter or route
+  them). It steps aside if dunst or another daemon is already running, and
+  speaks D-Bus itself, without a D-Bus library.
 - **A dmenu-style menu** for the app launcher, window switcher, key-binding
   help, session menu, or any list you build in Lua. The launcher (Mod+p)
   lists installed applications by name (`.desktop` files, honouring

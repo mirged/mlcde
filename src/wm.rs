@@ -347,6 +347,8 @@ pub struct Core {
     /// The system tray, while a bar section lists `tray` (see `tray.rs`).
     pub tray: Option<crate::tray::Tray>,
     pub wallpaper: crate::wallpaper::State,
+    /// Desktop notifications (see `notify.rs`).
+    pub notes: crate::notify::State,
     pub dirty_wallpaper: bool,
     /// The built-in compositor (opt-in, see `compositor.rs`).
     pub comp: crate::compositor::State,
@@ -558,6 +560,7 @@ impl Core {
             shots: Default::default(),
             tray: None,
             wallpaper: Default::default(),
+            notes: Default::default(),
             dirty_wallpaper: false,
             thumbs,
             pinch: None,
@@ -603,6 +606,7 @@ impl Core {
         }
         self.adopt_existing();
         self.started = true;
+        self.notify_sync();
         self.sync_telemetry();
         self.dirty_grabs = true;
         self.dirty_layout = true;
@@ -2056,6 +2060,7 @@ impl Core {
             .chain(self.error.as_ref().map(|(_, at)| *at + Duration::from_secs(8)))
             .chain(self.notice.as_ref().map(|(_, at)| *at + NOTICE_TIME))
             .chain(self.procs.next_timeout().map(|d| Instant::now() + d))
+            .chain(self.notify_deadline())
             .min()?;
         Some(t.saturating_duration_since(Instant::now()))
     }
@@ -2072,6 +2077,7 @@ impl Core {
 
     pub fn fire_timers(&mut self) {
         self.tick_animation();
+        self.notify_expire();
         self.picker_retry_grab();
         let now = Instant::now();
         let mut i = 0;
@@ -2237,6 +2243,7 @@ impl Core {
                         p.forget_drawn();
                         self.draw_picker();
                     }
+                } else if self.notify_expose(e.window) {
                 } else if self.menu.as_ref().is_some_and(|m| m.win == e.window) {
                     self.draw_menu();
                 } else if self.zoom.as_ref().is_some_and(|o| o.win == e.window) {
@@ -2383,6 +2390,9 @@ impl Core {
     }
 
     fn on_button_press(&mut self, e: ButtonPressEvent) {
+        if self.notify_click(e.event, e.detail) {
+            return;
+        }
         if self.picker.as_ref().is_some_and(|p| p.win == e.event) {
             self.picker_press(e.root_x as i32, e.root_y as i32, e.detail);
             return;

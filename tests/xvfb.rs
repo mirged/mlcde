@@ -79,6 +79,8 @@ impl Session {
             .env("HOME", self.dir.join("home"))
             .env("XDG_RUNTIME_DIR", self.dir.join("run"))
             .env_remove("MLCDE_SOCKET")
+            // never the developer's real session bus (notifications, #24)
+            .env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}", self.dir.join("no-bus").display()))
             .env_remove("WAYLAND_DISPLAY")
             .stdin(Stdio::null())
             .stdout(Stdio::null())

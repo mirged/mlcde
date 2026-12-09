@@ -98,6 +98,13 @@ de.is_restart = false
 ---@field primary? boolean
 ---@field enabled? boolean
 
+---@class de.NotifyConfig
+---@field enabled? boolean serve org.freedesktop.Notifications unless another daemon does
+---@field timeout? number seconds a popup stays when the app doesn't say (critical: until closed)
+---@field width? integer
+---@field position? "top_right"|"top_left"|"bottom_right"|"bottom_left"
+---@field max_visible? integer
+
 ---@class de.WallpaperConfig
 ---@field path? string PNG or JPEG; ~ is expanded
 ---@field mode? "fill"|"fit"|"stretch"|"center"|"tile"
@@ -133,6 +140,7 @@ de.is_restart = false
 ---@field outputs? table<string, de.OutputRule> keyed by output name
 ---@field log? de.LogConfig
 ---@field lua_timeout? number seconds a single Lua call may run (0 = no limit)
+---@field notifications? de.NotifyConfig
 ---@field telemetry? boolean
 ---@field telemetry_file? string
 
@@ -195,6 +203,7 @@ function de.button(spec, action, opts) end
 ---| "input_device" # fn(name, id, kind)
 ---| "idle" # fn("idle"|"active"|"lock")
 ---| "screenshot" # fn(path, w, h)
+---| "notification" # fn(app, summary, body, urgency, id): before the popup shows
 
 --- Adds a hook.
 ---@param event de.Event
@@ -690,6 +699,29 @@ function de.settings.confirm_outputs() end
 function de.settings.revert_outputs() end
 ---@return boolean
 function de.settings.pending_outputs() end
+
+---@class de.Notification
+---@field id integer
+---@field app string
+---@field summary string
+---@field body string markup removed
+---@field urgency "low"|"normal"|"critical"
+---@field time integer unix time
+
+--- The built-in notification daemon.
+de.notifications = {}
+--- Closes one notification, or all; in a "notification" hook this stops it showing.
+---@param id? integer
+function de.notifications.dismiss(id) end
+---@return de.Notification[] newest first, up to 50
+function de.notifications.history() end
+---@return de.Notification[]
+function de.notifications.shown() end
+--- True while mlcde owns org.freedesktop.Notifications.
+---@return boolean
+function de.notifications.serving() end
+--- A menu of recent notifications.
+function de.notifications.menu() end
 
 de.compositor = {}
 ---@return boolean

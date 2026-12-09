@@ -22,6 +22,26 @@ pub struct Colors {
     pub menu_sel_fg: u32,
 }
 
+/// `notifications = { enabled = true, timeout = 5, width = 360,
+/// position = "top_right", max_visible = 5 }`
+#[derive(Clone, Debug, PartialEq)]
+pub struct NotifyConfig {
+    /// Serve org.freedesktop.Notifications (unless another daemon does).
+    pub enabled: bool,
+    /// Seconds a popup stays when the app doesn't say (critical ones stay).
+    pub timeout: f64,
+    pub width: i32,
+    /// top_right | top_left | bottom_right | bottom_left
+    pub position: String,
+    pub max_visible: usize,
+}
+
+impl Default for NotifyConfig {
+    fn default() -> Self {
+        NotifyConfig { enabled: true, timeout: 5.0, width: 360, position: "top_right".into(), max_visible: 5 }
+    }
+}
+
 /// `wallpaper = { path = "~/wall.jpg", mode = "fill", color = "#1e1e2e" }`
 /// (or just a path). The colour defaults to `background`.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -163,6 +183,7 @@ pub struct Config {
     pub compositor: CompositorConfig,
     pub idle: IdleConfig,
     pub telemetry: bool,
+    pub notifications: NotifyConfig,
     pub telemetry_file: Option<String>,
     pub modkey: u16,
     pub border_width: u16,
@@ -206,6 +227,7 @@ impl Default for Config {
             compositor: CompositorConfig { backend: Backend::None, vsync: true, unredirect_fullscreen: true },
             idle: IdleConfig::default(),
             telemetry: false,
+            notifications: NotifyConfig::default(),
             telemetry_file: None,
             modkey: keys::MOD4,
             border_width: 2,
@@ -321,6 +343,30 @@ impl Config {
                 "compositor" => self.apply_compositor(&table(v).map_err(err)?)?,
                 "log" => apply_log(&table(v).map_err(err)?)?,
                 "lua_timeout" => crate::watchdog::set_limit(num(v).map_err(err)?),
+                "notifications" => {
+                    let t = table(v).map_err(err)?;
+                    let n = &mut self.notifications;
+                    for pair in t.pairs::<String, Value>() {
+                        let (k, v) = pair?;
+                        let err = |e: mlua::Error| mlua::Error::runtime(format!("notifications.{k}: {e}"));
+                        match k.as_str() {
+                            "enabled" => n.enabled = boolean(v).map_err(err)?,
+                            "timeout" => n.timeout = num(v).map_err(err)?,
+                            "width" => n.width = num(v).map_err(err)? as i32,
+                            "max_visible" => n.max_visible = num(v).map_err(err)? as usize,
+                            "position" => {
+                                let p = string(v).map_err(err)?;
+                                if !["top_right", "top_left", "bottom_right", "bottom_left"].contains(&p.as_str()) {
+                                    return Err(err(mlua::Error::runtime(format!(
+                                        "'{p}' (top_right|top_left|bottom_right|bottom_left)"
+                                    ))));
+                                }
+                                n.position = p;
+                            }
+                            _ => return Err(mlua::Error::runtime(format!("unknown notifications option '{k}'"))),
+                        }
+                    }
+                }
                 "telemetry" => self.telemetry = boolean(v).map_err(err)?,
                 "telemetry_file" => self.telemetry_file = Some(string(v).map_err(err)?),
                 "modkey" => {
@@ -569,6 +615,13 @@ impl Config {
         i.set("locker", self.idle.locker.clone())?;
         t.set("idle", i)?;
         t.set("lua_timeout", crate::watchdog::limit())?;
+        let n = lua.create_table()?;
+        n.set("enabled", self.notifications.enabled)?;
+        n.set("timeout", self.notifications.timeout)?;
+        n.set("width", self.notifications.width)?;
+        n.set("position", self.notifications.position.clone())?;
+        n.set("max_visible", self.notifications.max_visible)?;
+        t.set("notifications", n)?;
         t.set("telemetry", self.telemetry)?;
         t.set("border_width", self.border_width)?;
         t.set("gap_inner", self.gap_inner)?;
