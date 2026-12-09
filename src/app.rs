@@ -406,6 +406,7 @@ pub fn run(config: Option<PathBuf>) -> Result<(), String> {
             }
         }
         core.borrow_mut().fire_timers();
+        core.borrow_mut().procs_poll();
 
         // 2. Lua work, layout, drawing
         let arranged = settle(&lua, &core);
@@ -447,13 +448,16 @@ pub fn run(config: Option<PathBuf>) -> Result<(), String> {
         };
         let shots_fd = core.borrow().shots.fd();
         let ipc_fds = ipc.poll_fds();
+        let proc_fds = core.borrow().procs.fds();
+        let n_ipc = ipc_fds.len();
         let mut fds: Vec<libc::pollfd> = [xfd, shots_fd]
             .into_iter()
             .chain(ipc_fds)
+            .chain(proc_fds)
             .map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 })
             .collect();
         poll_fds(&mut fds, timeout);
-        if fds[2..].iter().any(|f| f.revents != 0) || ipc.deadline().is_some() {
+        if fds[2..2 + n_ipc].iter().any(|f| f.revents != 0) || ipc.deadline().is_some() {
             ipc.handle(&lua, &core);
         }
         if fds[1].revents & libc::POLLIN != 0 {

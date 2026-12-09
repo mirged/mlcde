@@ -583,24 +583,30 @@ end)
 
 --- Volume widget: scroll changes it, left click mutes, right click opens sound settings.
 function de.widgets.volume(interval)
-  return {
-    name = "volume",
-    interval = interval or 5,
-    update = function()
-      if not de.audio.available() then return "" end
-      local v, muted = de.audio.volume()
-      if not v then return "" end
-      if muted then return { text = "vol mute", fg = "#6c7086" } end
-      return string.format("vol %d%%", v)
-    end,
-    on_click = function(button)
-      if button == 1 then de.audio.toggle_mute()
-      elseif button == 4 then de.audio.change(5)
-      elseif button == 5 then de.audio.change(-5)
-      elseif button == 3 then de.settings.open("sound")
-      elseif button == 2 then de.quick_settings() end
-    end,
-  }
+  local function parse(out)
+    local v = tonumber(out:match("(%d+)%%"))
+    if not v then return "" end
+    if out:match("Mute: yes") then return { text = "vol mute", fg = "#6c7086" } end
+    return string.format("vol %d%%", v)
+  end
+  -- pactl can hang when the sound server is stuck: read it in the background.
+  local w = de.widgets.async("volume",
+    "LC_ALL=C pactl get-sink-volume @DEFAULT_SINK@ 2>/dev/null; LC_ALL=C pactl get-sink-mute @DEFAULT_SINK@ 2>/dev/null",
+    interval or 5, parse)
+  local update = w.update
+  w.update = function()
+    if not de.audio.available() then return "" end
+    return update()
+  end
+  w.on_click = function(button)
+    if button == 1 then de.audio.toggle_mute()
+    elseif button == 4 then de.audio.change(5)
+    elseif button == 5 then de.audio.change(-5)
+    elseif button == 3 then de.settings.open("sound")
+    elseif button == 2 then de.quick_settings() end
+    de.bar.update("volume")
+  end
+  return w
 end
 
 --- A small menu with the common toggles and a way into the full settings.

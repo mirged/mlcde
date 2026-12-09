@@ -931,6 +931,19 @@ pub fn install(lua: &Lua, core: &Shared, is_restart: bool) -> mlua::Result<()> {
 
     // --- process / session
     de.set("spawn", lua.create_function(|_, cmd: String| spawn(&cmd).map_err(|e| rt(format!("spawn '{cmd}': {e}"))))?)?;
+    // de.spawn_read(cmd, function(stdout, status) end, { timeout = secs })
+    de.set(
+        "spawn_read",
+        func(lua, core, |_, c, (cmd, f, opts): (String, Function, Option<Table>)| {
+            let timeout = match &opts {
+                Some(o) => o.get::<Option<f64>>("timeout")?,
+                None => None,
+            }
+            .filter(|t| *t > 0.0 && t.is_finite())
+            .map(std::time::Duration::from_secs_f64);
+            c.procs.spawn(&cmd, f, timeout).map_err(|e| rt(format!("spawn_read '{cmd}': {e}")))
+        })?,
+    )?;
     de.set(
         "quit",
         func(lua, core, |_, c, ()| {

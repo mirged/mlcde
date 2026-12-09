@@ -280,6 +280,8 @@ pub struct Core {
     pub clip: crate::shot::Clip,
     /// Screenshots being encoded/saved in the background.
     pub shots: crate::shot::Jobs,
+    /// Commands run by `de.spawn_read`, whose output is still coming.
+    pub procs: crate::procs::Procs,
     /// The built-in compositor (opt-in, see `compositor.rs`).
     pub comp: crate::compositor::State,
     pub thumbs: crate::thumbs::Thumbs,
@@ -459,6 +461,7 @@ impl Core {
             zoom: None,
             dirty_zoom: false,
             picker: None,
+            procs: Default::default(),
             comp: Default::default(),
             clip: Default::default(),
             shots: Default::default(),
@@ -1612,8 +1615,19 @@ impl Core {
             .chain(self.picker_grab_deadline())
             .chain(self.error.as_ref().map(|(_, at)| *at + Duration::from_secs(8)))
             .chain(self.notice.as_ref().map(|(_, at)| *at + NOTICE_TIME))
+            .chain(self.procs.next_timeout().map(|d| Instant::now() + d))
             .min()?;
         Some(t.saturating_duration_since(Instant::now()))
+    }
+
+    /// Queues the callbacks of `de.spawn_read` commands that finished.
+    pub fn procs_poll(&mut self) {
+        if self.procs.is_empty() {
+            return;
+        }
+        for (f, out, status) in self.procs.poll() {
+            self.signals.push_back(Signal::Call(f, vec![Arg::Str(out), Arg::Int(status)]));
+        }
     }
 
     pub fn fire_timers(&mut self) {

@@ -358,6 +358,7 @@ de.on(event, fn)   -- startup manage unmanage focus workspace layout title urgen
                    -- camera_move(x, y) geometry_change(client) zoom(scale) output(name, state)
                    -- input_device(name, id, kind)
 de.timer(secs, fn, repeat)  de.every(secs, fn)  de.after(secs, fn)  de.cancel(id)
+de.spawn_read(cmd, fn(stdout, status), {timeout=secs})   -- runs in the background, never blocks
 de.spawn(cmd)  de.spawn_once(cmd)  de.quit()  de.restart()  de.notify(msg)  de.log(...)
 
 de.focused()  de.clients([ws])  de.client(id)
@@ -392,7 +393,8 @@ de.menu{ prompt=, items={...}, on_select=fn(text, index), on_cancel=fn, allow_cu
 de.launcher()  de.window_switcher()  de.keys_help()  de.choose(prompt, {label = fn|cmd})
 de.rule{ match={class=, instance=, title=}, workspace=, floating=, fullscreen=, center=, geometry=, follow=, callback= }
 de.widgets.clock(fmt) cpu() mem() battery(name) volume() command(name, cmd, interval)
-de.util.read(cmd) run(cmd) read_file(path) executables() trim(s) shell_quote(s) serialize(v) idle_ms() exe()
+           async(name, cmd, interval, format(out, status))   -- command/volume run in the background
+de.util.read(cmd) run(cmd)   -- these two block the WM while cmd runs: prefer de.spawn_read read_file(path) executables() trim(s) shell_quote(s) serialize(v) idle_ms() exe()
 -- sound, monitors, input devices, keyboard, power, settings: see Settings
 ```
 

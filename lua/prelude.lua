@@ -10,7 +10,9 @@ function de.util.trim(s)
   return (s:gsub("^%s+", ""):gsub("%s+$", ""))
 end
 
---- Runs a shell command and returns its trimmed stdout (blocking!).
+--- Runs a shell command and returns its trimmed stdout. This blocks the
+--- whole WM while the command runs: in widgets and hooks, use
+--- de.spawn_read(cmd, function(stdout, status) ... end) instead.
 function de.util.read(cmd)
   local f = io.popen(cmd .. " 2>/dev/null")
   if not f then return "" end
@@ -389,7 +391,32 @@ function de.widgets.battery(name, interval)
   }
 end
 
---- A widget showing the output of a shell command.
+--- A widget that runs `cmd` in the background every `interval` seconds and
+--- shows its trimmed output; it keeps the last value until new output
+--- arrives, so a slow command never blocks the WM. `format(out, status)` may
+--- turn the output into a segment (or a list of them).
+function de.widgets.async(name, cmd, interval, format)
+  interval = interval or 10
+  local busy, last = false, nil
+  return {
+    name = name,
+    interval = interval,
+    update = function()
+      if not busy then
+        busy = true
+        de.spawn_read(cmd, function(out, status)
+          busy = false
+          out = de.util.trim(out)
+          if format then last = format(out, status) else last = out end
+          pcall(de.bar.set, name, last or "")
+        end, { timeout = math.max(5, interval * 3) })
+      end
+      return last
+    end,
+  }
+end
+
+--- A widget showing the output of a shell command (run in the background).
 function de.widgets.command(name, cmd, interval)
-  return { name = name, interval = interval or 10, update = function() return de.util.read(cmd) end }
+  return de.widgets.async(name, cmd .. " 2>/dev/null", interval)
 end

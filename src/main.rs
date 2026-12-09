@@ -11,6 +11,7 @@ mod log;
 mod lua_api;
 mod menu;
 mod outputs;
+mod procs;
 mod settings;
 mod shot;
 mod telemetry;
