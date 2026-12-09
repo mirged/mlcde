@@ -11,6 +11,7 @@ libc = "0.2.191"
 glow = "0.16"
 png = "0.18"
 rustybuzz = { version = "0.20", optional = true }
+zune-jpeg = { version = "0.4", default-features = false, features = ["std", "x86"] }
 unicode-bidi = "0.3"
 unicode-segmentation = "1.13"
 x11-dl = "2.21"

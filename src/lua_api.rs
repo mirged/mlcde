@@ -804,12 +804,6 @@ pub fn install(lua: &Lua, core: &Shared, is_restart: bool) -> mlua::Result<()> {
                 c.sync_telemetry();
                 // live reconfiguration
                 c.update_monitors();
-                if let Some(bg) = c.cfg.background {
-                    use x11rb::protocol::xproto::{ChangeWindowAttributesAux, ConnectionExt};
-                    let _ =
-                        c.conn.change_window_attributes(c.root, &ChangeWindowAttributesAux::new().background_pixel(bg));
-                    let _ = c.conn.clear_area(false, c.root, 0, 0, 0, 0);
-                }
                 let f = c.focused;
                 c.focused = None;
                 c.focus(f);

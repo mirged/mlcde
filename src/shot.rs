@@ -229,6 +229,12 @@ impl Jobs {
         self.wake_rd
     }
 
+    /// The write end of the wake-up pipe, for other worker threads (the
+    /// wallpaper) to wake the main loop with one byte.
+    pub fn waker(&self) -> RawFd {
+        self.wake_wr
+    }
+
     fn spawn(&mut self, img: Image, path: Option<PathBuf>, clipboard: bool) {
         if let Some(p) = &path {
             self.pending.insert(p.clone());

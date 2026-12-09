@@ -46,6 +46,8 @@ x11rb::atom_manager! {
         _NET_SYSTEM_TRAY_VISUAL,
         _XEMBED,
         _XEMBED_INFO,
+        _XROOTPMAP_ID,
+        ESETROOT_PMAP_ID,
         _NET_SUPPORTED,
         _NET_SUPPORTING_WM_CHECK,
         _NET_WM_NAME,
@@ -344,6 +346,8 @@ pub struct Core {
     pub procs: crate::procs::Procs,
     /// The system tray, while a bar section lists `tray` (see `tray.rs`).
     pub tray: Option<crate::tray::Tray>,
+    pub wallpaper: crate::wallpaper::State,
+    pub dirty_wallpaper: bool,
     /// The built-in compositor (opt-in, see `compositor.rs`).
     pub comp: crate::compositor::State,
     pub thumbs: crate::thumbs::Thumbs,
@@ -553,6 +557,8 @@ impl Core {
             clip: Default::default(),
             shots: Default::default(),
             tray: None,
+            wallpaper: Default::default(),
+            dirty_wallpaper: false,
             thumbs,
             pinch: None,
             xi,
@@ -590,11 +596,7 @@ impl Core {
             self.output_conn = s.outputs.iter().map(|o| (o.id, o.connected)).collect();
         }
         self.apply_output_rules(None);
-        if let Some(bg) = self.cfg.background {
-            let _ =
-                self.conn.change_window_attributes(self.root, &ChangeWindowAttributesAux::new().background_pixel(bg));
-            let _ = self.conn.clear_area(false, self.root, 0, 0, 0, 0);
-        }
+        self.dirty_wallpaper = true;
         self.status_text = self.text_prop(self.root, self.atoms.WM_NAME);
         if self.tectonic() {
             self.restore_world();
@@ -737,6 +739,7 @@ impl Core {
         self.recreate_bars();
         self.dirty_layout = true;
         self.dirty_bar = true;
+        self.dirty_wallpaper = true;
     }
 
     fn recreate_bars(&mut self) {

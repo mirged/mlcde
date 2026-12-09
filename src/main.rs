@@ -17,6 +17,7 @@ mod shot;
 mod telemetry;
 mod thumbs;
 mod tray;
+mod wallpaper;
 mod watchdog;
 mod wm;
 mod world;

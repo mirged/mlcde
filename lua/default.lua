@@ -53,7 +53,8 @@ de.config {
   focus_stealing = "urgent",      -- apps asking for focus: "allow" | "urgent" (mark it) | "deny"
   font = { "sans", "monospace" }, -- fontconfig names or file paths; later ones are fallbacks
   font_size = 14,                 -- pixels
-  background = "#1e1e2e",
+  background = "#1e1e2e",          -- desktop colour; false: leave the root window alone (feh & co.)
+  -- wallpaper = { path = "~/Pictures/wall.jpg", mode = "fill" },  -- PNG/JPEG; fill|fit|stretch|center|tile
   colors = {
     border_normal = "#45475a", border_focus = "#89b4fa", border_urgent = "#f38ba8",
     bar_bg = "#181825", bar_fg = "#cdd6f4", dim_fg = "#6c7086",

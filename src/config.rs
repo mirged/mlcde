@@ -22,6 +22,15 @@ pub struct Colors {
     pub menu_sel_fg: u32,
 }
 
+/// `wallpaper = { path = "~/wall.jpg", mode = "fill", color = "#1e1e2e" }`
+/// (or just a path). The colour defaults to `background`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Wallpaper {
+    pub path: Option<String>,
+    pub mode: crate::wallpaper::Mode,
+    pub color: Option<u32>,
+}
+
 #[derive(Clone, Debug)]
 pub struct BarConfig {
     pub enabled: bool,
@@ -171,6 +180,7 @@ pub struct Config {
     pub fonts: Vec<String>,
     pub font_size: f32,
     pub background: Option<u32>,
+    pub wallpaper: Wallpaper,
     /// Monitor rules applied at startup and on hotplug (`outputs = {...}`).
     pub outputs: Vec<crate::outputs::Rule>,
     pub colors: Colors,
@@ -213,6 +223,7 @@ impl Default for Config {
             fonts: vec!["sans".into()],
             font_size: 14.0,
             background: Some(0x1e1e2e),
+            wallpaper: Wallpaper::default(),
             outputs: vec![],
             colors: Colors {
                 border_normal: 0x45475a,
@@ -366,6 +377,7 @@ impl Config {
                         v => Some(color(v).map_err(err)?),
                     }
                 }
+                "wallpaper" => self.wallpaper = parse_wallpaper(v).map_err(err)?,
                 "idle" => {
                     self.apply_idle(&table(v).map_err(err)?)?;
                     ch.idle = true;
@@ -576,6 +588,15 @@ impl Config {
             Some(c) => t.set("background", hex(c))?,
             None => t.set("background", false)?,
         }
+        let wp = lua.create_table()?;
+        if let Some(p) = &self.wallpaper.path {
+            wp.set("path", p.clone())?;
+        }
+        wp.set("mode", self.wallpaper.mode.name())?;
+        if let Some(c) = self.wallpaper.color {
+            wp.set("color", hex(c))?;
+        }
+        t.set("wallpaper", wp)?;
         let c = &self.colors;
         let col = lua.create_table()?;
         for (k, v) in [
@@ -642,6 +663,29 @@ impl Config {
         }
         Ok(())
     }
+}
+
+/// `wallpaper = "~/wall.png"`, `wallpaper = { path, mode, color }`, or
+/// `false`/`nil` for none.
+fn parse_wallpaper(v: Value) -> mlua::Result<Wallpaper> {
+    let mut w = Wallpaper::default();
+    match v {
+        Value::Nil | Value::Boolean(false) => {}
+        Value::String(s) => w.path = Some(s.to_str()?.to_string()).filter(|p| !p.is_empty()),
+        Value::Table(t) => {
+            for pair in t.pairs::<String, Value>() {
+                let (k, v) = pair?;
+                match k.as_str() {
+                    "path" => w.path = Some(string(v)?).filter(|p| !p.is_empty()),
+                    "mode" => w.mode = crate::wallpaper::Mode::parse(&string(v)?).map_err(mlua::Error::runtime)?,
+                    "color" => w.color = Some(color(v)?),
+                    _ => return Err(mlua::Error::runtime(format!("unknown wallpaper option '{k}'"))),
+                }
+            }
+        }
+        _ => return Err(mlua::Error::runtime("expected a path or a table")),
+    }
+    Ok(w)
 }
 
 /// `outputs = { ["HDMI-1-0"] = { mode = "auto" | "2560x1440", rate = 240,

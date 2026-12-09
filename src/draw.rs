@@ -398,7 +398,7 @@ pub struct Canvas {
 }
 
 #[inline]
-fn blend(dst: u32, src: u32, a: u32) -> u32 {
+pub fn blend(dst: u32, src: u32, a: u32) -> u32 {
     let mix = |sh: u32| {
         let d = (dst >> sh) & 0xff;
         let s = (src >> sh) & 0xff;

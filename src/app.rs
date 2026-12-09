@@ -236,6 +236,10 @@ fn settle(lua: &Lua, core: &Shared) -> bool {
         if c.dirty_bar {
             c.draw_bars();
         }
+        if c.dirty_wallpaper && c.started {
+            c.dirty_wallpaper = false;
+            c.apply_wallpaper();
+        }
         if c.dirty_zoom {
             c.draw_zoom();
         }
@@ -488,6 +492,7 @@ pub fn run(config: Option<PathBuf>) -> Result<(), String> {
         }
         if fds[1].revents & libc::POLLIN != 0 {
             guarded(&core, "screenshots", || core.borrow_mut().shots_finish());
+            guarded(&core, "wallpaper", || core.borrow_mut().wallpaper_finish());
         }
     }
 

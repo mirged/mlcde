@@ -85,6 +85,21 @@ de.config { gap = 10, bar = { position = "bottom" } }
 de.key("Mod+e", function() de.spawn("thunar") end, "file manager")
 ```
 
+### Wallpaper
+
+```lua
+de.config { background = "#1e1e2e" }                                  -- a colour
+de.config { wallpaper = { path = "~/Pictures/wall.jpg", mode = "fill" } }  -- PNG or JPEG
+```
+
+Modes: `fill` (cover each monitor, cropping), `fit` (letterboxed in the
+`background` colour, or `wallpaper.color`), `stretch`, `center` and `tile`.
+The image is drawn per monitor on a worker thread, put in a root pixmap and
+advertised in `_XROOTPMAP_ID`/`ESETROOT_PMAP_ID` for picom and
+pseudo-transparent terminals. It is redrawn only when the file, the config or
+the monitor layout changes; the decoded image isn't kept in memory. Set
+`background = false` and no wallpaper to keep one set by `feh`/`xwallpaper`.
+
 If your config has an error, the error is shown in the bar and the default
 config is loaded instead, so you never lose your key bindings. Reload with
 **Mod+Shift+r**.
@@ -519,8 +534,7 @@ because it asks an already-running server on the session bus to make the window.
 ## Not yet implemented
 
 There's no StatusNotifierItem host (run `snixembed` for apps that only do
-SNI), no compositor (run `picom`), no wallpaper images (use
-`feh`/`xwallpaper`), and no Wayland support.
+SNI), no compositor (run `picom`), and no Wayland support.
 
 ## License
 
