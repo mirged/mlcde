@@ -138,7 +138,8 @@ impl Ipc {
                     Ok(n) if c.buf.len() + n > MAX_CODE => break Some(Err("error: code too large")),
                     Ok(n) => c.buf.extend_from_slice(&chunk[..n]),
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        break (now >= c.deadline).then_some(Err("error: timeout (the client never closed its write side)"));
+                        break (now >= c.deadline)
+                            .then_some(Err("error: timeout (the client never closed its write side)"));
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                     Err(_) => break Some(Err("")),

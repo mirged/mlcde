@@ -574,7 +574,9 @@ fn parse_output_rules(t: &Table) -> mlua::Result<Vec<crate::outputs::Rule>> {
         }
         spec.set("name", name.clone())?;
         let mut place = None;
-        for (k, side) in [("right_of", Side::RightOf), ("left_of", Side::LeftOf), ("above", Side::Above), ("below", Side::Below)] {
+        for (k, side) in
+            [("right_of", Side::RightOf), ("left_of", Side::LeftOf), ("above", Side::Above), ("below", Side::Below)]
+        {
             if let Some(other) = o.get::<Option<String>>(k)? {
                 if place.is_some() {
                     return Err(e("give only one of right_of, left_of, above, below".into()));

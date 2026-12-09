@@ -724,7 +724,11 @@ impl Core {
         })();
         match r {
             Ok(true) => {
-                crate::log::info!("wm", "applied the outputs config{}", only.map(|n| format!(" for {n}")).unwrap_or_default());
+                crate::log::info!(
+                    "wm",
+                    "applied the outputs config{}",
+                    only.map(|n| format!(" for {n}")).unwrap_or_default()
+                );
                 self.update_monitors();
             }
             Ok(false) => {}
@@ -1531,8 +1535,9 @@ impl Core {
         }
         if self.focused != Some(win) {
             let col = if urgent { self.cfg.colors.border_urgent } else { self.cfg.colors.border_normal };
-            let _ =
-                self.conn.change_window_attributes(win, &ChangeWindowAttributesAux::new().border_pixel(col | 0xff00_0000));
+            let _ = self
+                .conn
+                .change_window_attributes(win, &ChangeWindowAttributesAux::new().border_pixel(col | 0xff00_0000));
         }
         self.dirty_bar = true;
         if urgent {
@@ -1689,7 +1694,8 @@ impl Core {
             .filter_map(|c| {
                 let hidden = if tectonic {
                     let r = self.world_screen_rect(c);
-                    let r = Rect::new(r.x - HIDE_MARGIN, r.y - HIDE_MARGIN, r.w + 2 * HIDE_MARGIN, r.h + 2 * HIDE_MARGIN);
+                    let r =
+                        Rect::new(r.x - HIDE_MARGIN, r.y - HIDE_MARGIN, r.w + 2 * HIDE_MARGIN, r.h + 2 * HIDE_MARGIN);
                     !c.fullscreen && !c.pinned && !self.monitors.iter().any(|m| m.rect.intersect_area(&r) > 0)
                 } else {
                     self.ws_monitor(c.ws).is_none()
@@ -2254,7 +2260,13 @@ impl Core {
                     continue;
                 }
                 let Some(c) = self.clients.get(&e.window) else { return };
-                let cur = if atom == fs { c.fullscreen } else if atom == attention { c.urgent } else { false };
+                let cur = if atom == fs {
+                    c.fullscreen
+                } else if atom == attention {
+                    c.urgent
+                } else {
+                    false
+                };
                 let new = match d[0] {
                     0 => false,
                     1 => true,

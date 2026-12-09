@@ -130,7 +130,7 @@ pub fn resolve_rules(snap: &Snapshot, rules: &[Rule], only: Option<&str>) -> Vec
             && let Some(ref_o) = snap.outputs.iter().find(|x| &x.name == other && x.enabled())
             && let (Some(me), Some(m)) = (planned_size(o, &want), ref_o.mode_desc())
         {
-            let rs = (ref_o.rotation & (2 | 8) != 0).then_some((m.h as i32, m.w as i32)).unwrap_or((m.w as i32, m.h as i32));
+            let rs = if ref_o.rotation & (2 | 8) != 0 { (m.h as i32, m.w as i32) } else { (m.w as i32, m.h as i32) };
             want.pos = Some(match side {
                 Side::RightOf => (ref_o.x + rs.0, ref_o.y),
                 Side::LeftOf => (ref_o.x - me.0, ref_o.y),

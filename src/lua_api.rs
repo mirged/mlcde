@@ -1354,9 +1354,12 @@ pub fn install(lua: &Lua, core: &Shared, is_restart: bool) -> mlua::Result<()> {
     // --- debugging
     let debug = lua.create_table()?;
     // Exercises panic recovery (#5): the session must survive this.
-    debug.set("panic", lua.create_function(|_, msg: Option<String>| -> mlua::Result<()> {
-        panic!("de.debug.panic: {}", msg.unwrap_or_else(|| "test".into()))
-    })?)?;
+    debug.set(
+        "panic",
+        lua.create_function(|_, msg: Option<String>| -> mlua::Result<()> {
+            panic!("de.debug.panic: {}", msg.unwrap_or_else(|| "test".into()))
+        })?,
+    )?;
     de.set("debug", debug)?;
 
     lua.globals().set("de", de)?;
