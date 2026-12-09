@@ -1514,13 +1514,11 @@ impl App {
     fn release(&mut self) {
         match self.drag.take() {
             Some(Drag::Slider { row, v, .. }) => self.act(row, Act::Set(v)),
-            Some(Drag::Mon { idx, orig, .. }) => {
-                if (self.mons[idx].x, self.mons[idx].y) != orig {
-                    self.snap_mon(idx);
-                    self.normalize_mons();
-                }
+            Some(Drag::Mon { idx, orig, .. }) if (self.mons[idx].x, self.mons[idx].y) != orig => {
+                self.snap_mon(idx);
+                self.normalize_mons();
             }
-            None => {}
+            Some(Drag::Mon { .. }) | None => {}
         }
     }
 
