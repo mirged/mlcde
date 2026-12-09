@@ -50,6 +50,7 @@ de.config {
   smart_gaps = false,
   focus_follows_mouse = true,
   click_to_focus = true,
+  focus_stealing = "urgent",      -- apps asking for focus: "allow" | "urgent" (mark it) | "deny"
   font = { "sans", "monospace" }, -- fontconfig names or file paths; later ones are fallbacks
   font_size = 14,                 -- pixels
   background = "#1e1e2e",

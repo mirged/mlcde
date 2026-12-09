@@ -121,6 +121,26 @@ pub struct IdleConfig {
     pub locker: Option<String>,
 }
 
+/// What `_NET_ACTIVE_WINDOW` requests from applications do (issue #13).
+/// Requests from pagers and tools (`wmctrl`, `xdotool`) are always honoured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FocusStealing {
+    Allow,
+    /// Mark the window urgent instead of switching to it.
+    Urgent,
+    Deny,
+}
+
+impl FocusStealing {
+    pub fn name(self) -> &'static str {
+        match self {
+            FocusStealing::Allow => "allow",
+            FocusStealing::Urgent => "urgent",
+            FocusStealing::Deny => "deny",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub mode: Mode,
@@ -139,6 +159,7 @@ pub struct Config {
     pub smart_gaps: bool,
     pub focus_follows_mouse: bool,
     pub click_to_focus: bool,
+    pub focus_stealing: FocusStealing,
     pub master_ratio: f32,
     pub master_count: usize,
     pub default_layout: String,
@@ -180,6 +201,7 @@ impl Default for Config {
             smart_gaps: false,
             focus_follows_mouse: true,
             click_to_focus: true,
+            focus_stealing: FocusStealing::Urgent,
             master_ratio: 0.55,
             master_count: 1,
             default_layout: "tile".into(),
@@ -301,6 +323,18 @@ impl Config {
                 "smart_gaps" => self.smart_gaps = boolean(v).map_err(err)?,
                 "focus_follows_mouse" => self.focus_follows_mouse = boolean(v).map_err(err)?,
                 "click_to_focus" => self.click_to_focus = boolean(v).map_err(err)?,
+                "focus_stealing" => {
+                    self.focus_stealing = match string(v).map_err(err)?.as_str() {
+                        "allow" => FocusStealing::Allow,
+                        "urgent" => FocusStealing::Urgent,
+                        "deny" => FocusStealing::Deny,
+                        o => {
+                            return Err(mlua::Error::runtime(format!(
+                                "config.focus_stealing: '{o}' (allow|urgent|deny)"
+                            )));
+                        }
+                    }
+                }
                 "master_ratio" => self.master_ratio = num(v).map_err(err)? as f32,
                 "master_count" => self.master_count = num(v).map_err(err)? as usize,
                 "default_layout" | "layout" => self.default_layout = string(v).map_err(err)?,
@@ -525,6 +559,7 @@ impl Config {
         t.set("smart_gaps", self.smart_gaps)?;
         t.set("focus_follows_mouse", self.focus_follows_mouse)?;
         t.set("click_to_focus", self.click_to_focus)?;
+        t.set("focus_stealing", self.focus_stealing.name())?;
         t.set("master_ratio", self.master_ratio)?;
         t.set("master_count", self.master_count)?;
         t.set("default_layout", self.default_layout.clone())?;

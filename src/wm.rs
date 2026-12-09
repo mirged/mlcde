@@ -2570,6 +2570,21 @@ impl Core {
                 }
             }
         } else if e.type_ == a._NET_ACTIVE_WINDOW {
+            // data[0] is the source: 2 = pager or user tool, 1 = application,
+            // 0 = an old client (treated as an application).
+            use crate::config::FocusStealing;
+            let from_app = d[0] != 2;
+            if from_app && self.focused != Some(e.window) && self.clients.contains_key(&e.window) {
+                match self.cfg.focus_stealing {
+                    FocusStealing::Allow => {}
+                    FocusStealing::Urgent => {
+                        crate::log::debug!("wm", "{:#x} asked for focus: marked urgent", e.window);
+                        self.set_urgent(e.window, true);
+                        return;
+                    }
+                    FocusStealing::Deny => return,
+                }
+            }
             if let Some(c) = self.clients.get(&e.window) {
                 let ws = c.ws;
                 if self.ws_monitor(ws).is_none() {
