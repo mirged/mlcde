@@ -285,6 +285,27 @@ impl Core {
         ));
     }
 
+    /// Whether a window asks for the compositor to step aside right now.
+    /// A fullscreen window covering a whole monitor (checking against the
+    /// root would never match with more than one monitor, #39), if
+    /// `unredirect_fullscreen` is on; or a window with
+    /// `_NET_WM_BYPASS_COMPOSITOR = 1` that is fullscreen or focused,
+    /// whatever that option says (#40). A window that set it to 2 never
+    /// suspends compositing. Never while the zoom view, a menu or the
+    /// screenshot picker is up: they need the compositor's view.
+    pub fn comp_bypassed(&self, unredirect_fullscreen: bool) -> bool {
+        if self.zoom.is_some() || self.menu.is_some() || self.picker.is_some() {
+            return false;
+        }
+        self.clients.iter().any(|(&w, c)| {
+            if c.bypass == 2 || !self.is_visible(w) {
+                return false;
+            }
+            let covers = c.fullscreen && self.monitors.iter().any(|m| c.geom.covers(&m.rect));
+            (covers && unredirect_fullscreen) || (c.bypass == 1 && (c.fullscreen || self.focused == Some(w)))
+        })
+    }
+
     /// When the main loop should next look at the compositor.
     pub fn comp_deadline(&self) -> Option<Instant> {
         let setup = self.comp.active.as_ref().and_then(|c| c.deadline());

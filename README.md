@@ -256,7 +256,10 @@ de.config { compositor = { backend = "gl", vsync = true, unredirect_fullscreen =
 It redirects all windows, draws them through GLX with
 `GLX_EXT_texture_from_pixmap` (no copies), repaints only when XDamage reports
 a change, and VSyncs its frames. A window covering the whole screen in
-fullscreen (a game, a video) suspends compositing until it leaves. If anything
+fullscreen (a game, a video) suspends compositing until it leaves, and so
+does a fullscreen or focused window that asks for it with
+`_NET_WM_BYPASS_COMPOSITOR = 1` (SDL, Wine/Proton and mpv set it). A window
+that sets it to 2 keeps being composited even fullscreen. If anything
 is missing (no GLX, no texture_from_pixmap, another compositor such as picom
 running) mlcde says so in the bar and carries on without one.
 `de.compositor.info()` returns `{ active, suspended, renderer, frames, error }`.

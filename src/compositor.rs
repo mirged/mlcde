@@ -1081,16 +1081,11 @@ impl Core {
         if !want {
             self.comp.error = None;
             self.comp_sup.reset();
+            self.comp.suspended = false;
             return;
         }
-        // fullscreen: suspend while a window covers a whole monitor. Checking
-        // against the root would never match with more than one monitor (#39).
-        let cover =
-            opts.unredirect_fullscreen && self.zoom.is_none() && self.menu.is_none() && self.picker.is_none() && {
-                self.clients.iter().any(|(&w, c)| {
-                    c.fullscreen && self.is_visible(w) && self.monitors.iter().any(|m| c.geom.covers(&m.rect))
-                })
-            };
+        // fullscreen or _NET_WM_BYPASS_COMPOSITOR: see `comp_bypassed`
+        let cover = self.comp_bypassed(opts.unredirect_fullscreen);
         if self.comp.active.is_some() {
             if cover {
                 crate::log::info!("compositor", "suspending: a fullscreen window covers a monitor");

@@ -168,7 +168,7 @@ end, { timeout = 5 })
 
 Fields: `id class instance title workspace floating fullscreen urgent fixed
 transient focused visible geometry pinned on_screen world_geometry pid
-responding sticky hidden states`. `geometry` and `world_geometry` are
+bypass_compositor responding sticky hidden states`. `geometry` and `world_geometry` are
 `{x, y, w, h}`; `world_geometry` (tectonic) is the world position of the
 outer corner with the client size; `states` lists `_NET_WM_STATE` names like
 `"fullscreen"`, `"above"`.

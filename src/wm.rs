@@ -79,6 +79,7 @@ x11rb::atom_manager! {
         _NET_DESKTOP_VIEWPORT,
         _NET_DESKTOP_GEOMETRY,
         _NET_WM_PID,
+        _NET_WM_BYPASS_COMPOSITOR,
         _NET_WM_PING,
         _NET_WM_WINDOW_TYPE_NOTIFICATION,
         _NET_WM_WINDOW_TYPE_MENU,
@@ -185,6 +186,9 @@ pub struct Client {
     pub pre_max: Option<Rect>,
     /// `_NET_WM_PID`, if set.
     pub pid: Option<u32>,
+    /// `_NET_WM_BYPASS_COMPOSITOR` (#40): 0 no preference, 1 please
+    /// unredirect me (games, video), 2 keep compositing me.
+    pub bypass: u32,
     /// The client answers `_NET_WM_PING`; when the last ping was sent and
     /// not yet answered.
     pub ping: bool,
@@ -342,6 +346,10 @@ pub struct Core {
     pub winshot: Option<crate::shot::WinShot>,
     pub shot_delayed: Option<crate::shot::Delayed>,
     pub comp_sup: crate::comp_proc::Supervisor,
+    /// Where the pointer was at the last EnterNotify, or when focus last
+    /// changed some other way (see the EnterNotify handler).
+    pub enter_at: Option<(i16, i16)>,
+    focus_by_pointer: bool,
     pub damage_ready: std::cell::Cell<bool>,
     /// Clipboard contents mlcde serves (screenshots).
     pub clip: crate::shot::Clip,
@@ -482,6 +490,7 @@ impl Core {
             atoms._NET_DESKTOP_VIEWPORT,
             atoms._NET_DESKTOP_GEOMETRY,
             atoms._NET_WM_PID,
+            atoms._NET_WM_BYPASS_COMPOSITOR,
             atoms._NET_WM_PING,
             atoms._NET_WM_WINDOW_TYPE_NOTIFICATION,
             atoms._NET_WM_WINDOW_TYPE_MENU,
@@ -563,6 +572,8 @@ impl Core {
             winshot: None,
             shot_delayed: None,
             comp_sup: Default::default(),
+            enter_at: None,
+            focus_by_pointer: false,
             damage_ready: Default::default(),
             picker: None,
             procs: Default::default(),
@@ -1179,6 +1190,7 @@ impl Core {
             hidden: false,
             pre_max: None,
             pid: self.prop32(win, self.atoms._NET_WM_PID, 1).first().copied(),
+            bypass: self.prop32(win, self.atoms._NET_WM_BYPASS_COMPOSITOR, 1).first().copied().unwrap_or(0),
             ping: info.protocols.contains(&self.atoms._NET_WM_PING),
             ping_sent: None,
             net_state: info.net_state.clone(),
@@ -1427,6 +1439,11 @@ impl Core {
             let ws = self.cur_ws();
             self.workspaces.get(ws).and_then(|w| w.history.last().or(w.clients.first()).copied())
         });
+        if win != self.focused && !self.focus_by_pointer && self.cfg.focus_follows_mouse {
+            // where the pointer is now, so a crossing without movement doesn't undo this
+            self.enter_at =
+                self.conn.query_pointer(self.root).ok().and_then(|c| c.reply().ok()).map(|p| (p.root_x, p.root_y));
+        }
         if let Some(old) = self.focused.filter(|o| Some(*o) != win)
             && let Some(c) = self.clients.get(&old)
         {
@@ -2159,6 +2176,14 @@ impl Core {
             }
             Event::DestroyNotify(e) => self.unmanage(e.window),
             Event::EnterNotify(e) => {
+                // A window mapped or unmapped under a pointer that didn't move
+                // (the compositor's overlay coming and going, a layout change)
+                // also sends EnterNotify. If focus moved some other way (keys,
+                // Lua) since the pointer was last seen here, such a crossing
+                // must not take it back: starting the compositor refocused
+                // whatever was under the pointer (seen with #40).
+                let at = (e.root_x, e.root_y);
+                let moved = self.enter_at.replace(at) != Some(at);
                 // While the camera or plates glide, the pointer "crosses" windows without
                 // the user moving it: those crossings must not steal focus.
                 if self.drag.is_some()
@@ -2166,6 +2191,7 @@ impl Core {
                     || self.zoom.is_some()
                     || !self.cfg.focus_follows_mouse
                     || self.animating()
+                    || !moved
                 {
                     return;
                 }
@@ -2173,7 +2199,9 @@ impl Core {
                     return;
                 }
                 if self.clients.contains_key(&e.event) && self.focused != Some(e.event) {
+                    self.focus_by_pointer = true;
                     self.focus(Some(e.event));
+                    self.focus_by_pointer = false;
                 } else if e.event == self.root {
                     let mi = self.monitor_at(e.root_x as i32, e.root_y as i32);
                     if mi != self.mon {
@@ -2554,7 +2582,17 @@ impl Core {
             self.manage_dock(e.window, geom);
             return;
         }
-        if !self.clients.contains_key(&e.window) || e.state == Property::DELETE {
+        if !self.clients.contains_key(&e.window) {
+            return;
+        }
+        if e.atom == self.atoms._NET_WM_BYPASS_COMPOSITOR {
+            let v = self.prop32(e.window, e.atom, 1).first().copied().unwrap_or(0);
+            if let Some(c) = self.clients.get_mut(&e.window) {
+                c.bypass = v;
+            }
+            return; // comp_update picks it up this turn
+        }
+        if e.state == Property::DELETE {
             return;
         }
         let a = &self.atoms;

@@ -101,6 +101,7 @@ impl UserData for LuaClient {
         });
         fields.add_field_method_get("pinned", |_, this| Ok(this.read(|_, c| c.pinned)));
         fields.add_field_method_get("pid", |_, this| Ok(this.read(|_, c| c.pid).flatten()));
+        fields.add_field_method_get("bypass_compositor", |_, this| Ok(this.read(|_, c| c.bypass)));
         fields.add_field_method_get("responding", |_, this| Ok(this.read(|core, c| core.responding(c.win))));
         fields.add_field_method_get("sticky", |_, this| Ok(this.read(|core, c| core.is_sticky(c.win))));
         fields.add_field_method_get("hidden", |_, this| Ok(this.read(|_, c| c.hidden)));

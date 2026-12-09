@@ -300,6 +300,7 @@ function de.screenshot(what) end
 ---@field on_screen boolean
 ---@field world_geometry de.Rect? tectonic: world x,y of the outer corner, client w,h
 ---@field pid integer?
+---@field bypass_compositor integer _NET_WM_BYPASS_COMPOSITOR: 0 none, 1 unredirect me, 2 keep compositing
 ---@field responding boolean answers _NET_WM_PING
 ---@field sticky boolean
 ---@field hidden boolean
