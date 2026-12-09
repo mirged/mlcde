@@ -44,6 +44,7 @@ x11rb::atom_manager! {
         _NET_WM_STATE,
         _NET_WM_STATE_FULLSCREEN,
         _NET_WM_STATE_DEMANDS_ATTENTION,
+        _NET_WM_STATE_HIDDEN,
         _NET_ACTIVE_WINDOW,
         _NET_CLIENT_LIST,
         _NET_CLOSE_WINDOW,
@@ -134,6 +135,9 @@ pub struct Client {
     /// `_NET_WM_STATE` atoms, written back whole whenever one changes (so
     /// states the client set itself aren't erased).
     pub net_state: Vec<Atom>,
+    /// Parked out of sight: `_NET_WM_STATE_HIDDEN` and WM_STATE = Iconic are set,
+    /// so apps can stop rendering (issue #8). The window stays mapped.
+    pub hidden: bool,
     pub fixed: bool,
     pub never_focus: bool,
     pub can_delete: bool,
@@ -223,6 +227,10 @@ pub struct ButtonBinding {
 
 /// Screen coordinates are clamped to ±this before reaching X (see `Core::configure`).
 pub const OFFSCREEN: i32 = 16000;
+
+/// Tectonic mode: a window this close to a monitor still counts as visible,
+/// so panning along an edge doesn't flip it between hidden and shown.
+const HIDE_MARGIN: i32 = 64;
 
 /// (monitor, work area, tiled windows, computed rects or None for floating)
 pub type Arrangement = (usize, Rect, Vec<Window>, Option<Vec<Rect>>);
@@ -393,6 +401,7 @@ impl Core {
             atoms._NET_WM_STATE,
             atoms._NET_WM_STATE_FULLSCREEN,
             atoms._NET_WM_STATE_DEMANDS_ATTENTION,
+            atoms._NET_WM_STATE_HIDDEN,
             atoms._NET_ACTIVE_WINDOW,
             atoms._NET_CLIENT_LIST,
             atoms._NET_CLOSE_WINDOW,
@@ -1014,6 +1023,7 @@ impl Core {
             floating,
             fullscreen: false,
             urgent: false,
+            hidden: false,
             net_state: info.net_state.clone(),
             fixed: info.fixed,
             never_focus: info.never_focus,
@@ -1064,6 +1074,8 @@ impl Core {
         if info.urgent || info.net_state.contains(&self.atoms._NET_WM_STATE_DEMANDS_ATTENTION) {
             self.set_urgent(win, true);
         }
+        // Left over from before a restart: the next arrangement decides again.
+        self.set_net_state(win, self.atoms._NET_WM_STATE_HIDDEN, false);
         self.pending_map.push(win);
         self.pending_focus = Some(win);
         self.dirty_layout = true;
@@ -1632,6 +1644,49 @@ impl Core {
         for w in stack.into_iter().chain(bars).chain(floats).chain(fulls).chain(menu) {
             let _ = self.conn.configure_window(w, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
         }
+        self.update_hidden();
+    }
+
+    /// Marks windows that are out of sight as hidden (and the others as not):
+    /// classic, those on workspaces no monitor shows; tectonic, those that are
+    /// off every monitor by more than HIDE_MARGIN once the camera has landed.
+    pub fn update_hidden(&mut self) {
+        if self.animating() {
+            return;
+        }
+        let tectonic = self.tectonic();
+        let changes: Vec<(Window, bool)> = self
+            .clients
+            .values()
+            .filter_map(|c| {
+                let hidden = if tectonic {
+                    let r = self.world_screen_rect(c);
+                    let r = Rect::new(r.x - HIDE_MARGIN, r.y - HIDE_MARGIN, r.w + 2 * HIDE_MARGIN, r.h + 2 * HIDE_MARGIN);
+                    !c.fullscreen && !c.pinned && !self.monitors.iter().any(|m| m.rect.intersect_area(&r) > 0)
+                } else {
+                    self.ws_monitor(c.ws).is_none()
+                };
+                (hidden != c.hidden).then_some((c.win, hidden))
+            })
+            .collect();
+        for (w, hidden) in changes {
+            self.set_hidden(w, hidden);
+        }
+    }
+
+    fn set_hidden(&mut self, win: Window, hidden: bool) {
+        let Some(c) = self.clients.get_mut(&win) else { return };
+        c.hidden = hidden;
+        self.set_net_state(win, self.atoms._NET_WM_STATE_HIDDEN, hidden);
+        // WM_STATE: 1 = Normal, 3 = Iconic
+        let state = if hidden { 3 } else { 1 };
+        let _ = self.conn.change_property32(
+            PropMode::REPLACE,
+            win,
+            self.atoms.WM_STATE,
+            self.atoms.WM_STATE,
+            &[state, NONE],
+        );
     }
 
     pub fn map_pending(&mut self) {
@@ -2201,6 +2256,11 @@ impl Core {
 
     pub fn cleanup(&mut self) {
         self.comp_stop();
+        // Whatever comes next shows every window: none of them is hidden then.
+        let hidden: Vec<Window> = self.clients.values().filter(|c| c.hidden).map(|c| c.win).collect();
+        for w in hidden {
+            self.set_hidden(w, false);
+        }
         self.telemetry.end();
         self.close_zoom_now();
         // Bring every client back on-screen so nothing is lost if another WM starts.
