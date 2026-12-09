@@ -136,7 +136,7 @@ impl Core {
                 })
                 .unwrap_or(centered)
         };
-        let c = self.clients.get_mut(&win).unwrap();
+        let Some(c) = self.clients.get_mut(&win) else { return };
         c.world = rect;
         c.slide = None;
         if Self::is_solid(c) {
@@ -175,7 +175,7 @@ impl Core {
         let dur = self.anim_dur();
         let mut moved = 0;
         for p in plates {
-            let c = self.clients.get_mut(&p.id).unwrap();
+            let Some(c) = self.clients.get_mut(&p.id) else { continue };
             if c.world == p.rect {
                 continue;
             }
@@ -609,8 +609,8 @@ impl Core {
         }
         let bars: Vec<Window> = self.monitors.iter().map(|m| m.bar).filter(|&b| b != NONE).collect();
         let overlays = self.zoom.as_ref().map(|o| o.win).into_iter().chain(self.menu.as_ref().map(|m| m.win));
-        let stack: Vec<Window> =
-            solids.into_iter().chain(bars).chain(floats).chain(pinned).chain(fulls).chain(overlays).collect();
+        let base: Vec<Window> = solids.into_iter().chain(bars).chain(floats).chain(pinned).chain(fulls).collect();
+        let stack: Vec<Window> = self.apply_above_below(base).into_iter().chain(overlays).collect();
         // Restacking every animation frame would be wasted requests.
         if stack != self.last_stack {
             for &w in &stack {
@@ -618,6 +618,8 @@ impl Core {
             }
             self.last_stack = stack;
         }
+        self.update_hidden();
+        self.update_workarea();
     }
 
     // ------------------------------------------------------------------
@@ -676,7 +678,7 @@ impl Core {
             let mut later = vec![];
             for (w, k) in origin {
                 let visible = shown.iter().any(|&(ws, _)| ws == k);
-                let c = self.clients.get_mut(&w).unwrap();
+                let Some(c) = self.clients.get_mut(&w) else { continue };
                 c.ws = 0;
                 c.slide = None;
                 if visible && !c.pinned {
@@ -700,9 +702,11 @@ impl Core {
                 self.place_from_workspace(w, Rect::new(0, 0, g.w, g.h), k);
             }
             self.settle(&[]);
+        } else {
+            self.spread_to_workspaces();
         }
         self.telemetry.muted = false;
-        // Going classic: everything is in workspace 1 and the layouts take over.
+        // Going classic: each window is in its district's workspace (#18) and the layouts take over.
         let wins: Vec<Window> = self.clients.keys().copied().collect();
         for w in wins {
             self.save_state(&self.clients[&w]);
@@ -715,10 +719,78 @@ impl Core {
         self.focus(f);
     }
 
+    /// Going classic (#18): each window goes to the workspace of the district
+    /// (bookmark n = workspace n) it sits in, the reverse of what going
+    /// tectonic does; the monitor shows the district the camera is at.
+    fn spread_to_workspaces(&mut self) {
+        let a = self.work_area(self.mon);
+        let n_ws = self.workspaces.len().min(9);
+        let districts: Vec<(usize, Rect)> = self
+            .world
+            .bookmarks
+            .iter()
+            .filter(|(n, _)| (1..=n_ws as u32).contains(n))
+            .map(|(n, b)| (*n as usize - 1, Rect::new(b.x + a.x, b.y + a.y, a.w, a.h)))
+            .collect();
+        let here = match self.world.at_bookmark {
+            Some(n) if (1..=n_ws as u32).contains(&n) => n as usize - 1,
+            _ => {
+                let vp = self.viewport(self.mon);
+                district_of(vp, &districts).unwrap_or(0)
+            }
+        };
+        let wins: Vec<(Window, Rect)> = self
+            .workspaces
+            .iter()
+            .flat_map(|w| w.clients.iter())
+            .filter_map(|w| self.clients.get(w).map(|c| (*w, c.world)))
+            .collect();
+        let target: std::collections::HashMap<Window, usize> = wins
+            .iter()
+            .map(|&(w, r)| {
+                let pinned = self.clients.get(&w).is_some_and(|c| c.pinned || c.fullscreen);
+                // pinned windows are on the glass: they belong where you are looking
+                let k = if r.w <= 0 || pinned { here } else { district_of(r, &districts).unwrap_or(0) };
+                (w, k)
+            })
+            .collect();
+        let mut lists = vec![(vec![], vec![]); self.workspaces.len()];
+        for ws in &self.workspaces {
+            for w in &ws.clients {
+                lists[target.get(w).copied().unwrap_or(0)].0.push(*w);
+            }
+            for w in &ws.history {
+                lists[target.get(w).copied().unwrap_or(0)].1.push(*w);
+            }
+        }
+        for (k, (clients, history)) in lists.into_iter().enumerate() {
+            self.workspaces[k].clients = clients;
+            self.workspaces[k].history = history;
+        }
+        for (w, k) in target {
+            if let Some(c) = self.clients.get_mut(&w) {
+                c.ws = k;
+            }
+        }
+        // show the camera's district here, without two monitors on one workspace
+        let mi = self.mon;
+        let old = self.monitors[mi].ws;
+        if let Some(o) = self.monitors.iter().position(|m| m.ws == here)
+            && o != mi
+        {
+            self.monitors[o].ws = old;
+        }
+        self.monitors[mi].ws = here;
+    }
+
     pub fn sync_telemetry(&mut self) {
         let path = self.cfg.telemetry_file.clone();
+        let was = self.telemetry.recording();
         if let Err(e) = self.telemetry.sync(self.cfg.telemetry, path.as_deref(), self.cfg.mode.name()) {
             self.report_error(e);
+        } else if !was && self.telemetry.recording() {
+            let p = path.unwrap_or_else(|| crate::telemetry::default_path().display().to_string());
+            self.notice(format!("telemetry on: recording focus changes (window ids only) to {p}"));
         }
     }
 
@@ -743,5 +815,54 @@ impl Core {
         if !s.is_empty() {
             self.world.deserialize(&s);
         }
+    }
+}
+
+/// The district (workspace index) a rect belongs to: the one whose viewport
+/// it overlaps most, else the nearest whose viewport is within half a screen
+/// of its centre, else None.
+pub fn district_of(r: Rect, districts: &[(usize, Rect)]) -> Option<usize> {
+    let best = districts
+        .iter()
+        .map(|&(k, vp)| (k, vp.intersect_area(&r)))
+        .filter(|&(_, a)| a > 0)
+        .max_by_key(|&(k, a)| (a, std::cmp::Reverse(k)));
+    if let Some((k, _)) = best {
+        return Some(k);
+    }
+    let (cx, cy) = r.center();
+    districts
+        .iter()
+        .map(|&(k, vp)| {
+            let dx = (vp.x - cx).max(cx - (vp.x + vp.w)).max(0) as i64;
+            let dy = (vp.y - cy).max(cy - (vp.y + vp.h)).max(0) as i64;
+            (k, dx * dx + dy * dy, vp)
+        })
+        .filter(|&(_, d2, vp)| {
+            let lim = (vp.w.min(vp.h) / 2) as i64;
+            d2 <= lim * lim
+        })
+        .min_by_key(|&(k, d2, _)| (d2, k))
+        .map(|(k, _, _)| k)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_go_to_their_district() {
+        // districts 1 and 2 side by side, 3 below; screens of 1000x600
+        let d =
+            [(0, Rect::new(0, 0, 1000, 600)), (1, Rect::new(1100, 0, 1000, 600)), (2, Rect::new(0, 2000, 1000, 600))];
+        assert_eq!(district_of(Rect::new(100, 100, 300, 200), &d), Some(0));
+        assert_eq!(district_of(Rect::new(1200, 50, 300, 200), &d), Some(1));
+        // straddling: most overlap wins
+        assert_eq!(district_of(Rect::new(900, 0, 400, 300), &d), Some(1));
+        // in the gap, near district 3
+        assert_eq!(district_of(Rect::new(100, 2650, 200, 100), &d), Some(2));
+        // far from everything
+        assert_eq!(district_of(Rect::new(9000, 9000, 100, 100), &d), None);
+        assert_eq!(district_of(Rect::new(0, 0, 10, 10), &[]), None);
     }
 }

@@ -221,9 +221,53 @@ function de.power.get()
   }
 end
 
-local lock = { timer = nil, done = false }
+local lock = { timer = nil, done = false, cmd = nil }
+
+-- Screen lockers, best first. Each is started by de.lock() and must lock
+-- right away (no daemon needed).
+local LOCKERS = {
+  { "xsecurelock", "xsecurelock" },
+  { "i3lock", "i3lock -n -c 1e1e2e" },
+  { "slock", "slock" },
+  { "xlock", "xlock -mode blank" },
+  -- these only talk to a daemon, which must be running
+  { "light-locker-command", "light-locker-command -l", daemon = "light-locker" },
+  { "xscreensaver-command", "xscreensaver-command -lock", daemon = "xscreensaver" },
+}
+
+--- The command de.lock() runs: idle.locker from de.config, the power
+--- settings' lock command, or the first installed locker (nil if none).
+function de.power.locker()
+  if lock.cmd and lock.cmd ~= "" then return lock.cmd end
+  local cfg = de.get_config().idle.locker
+  if cfg then return cfg end
+  for _, l in ipairs(LOCKERS) do
+    if de.util.have(l[1]) and (not l.daemon or de.util.read("pgrep -x " .. l.daemon) ~= "") then return l[2] end
+  end
+end
+
+--- Locks the screen now. Without a locker this asks logind, which only
+--- does something if a listener such as xss-lock runs: you get a warning.
+function de.lock()
+  local cmd = de.power.locker()
+  de.emit("idle", "lock")
+  if cmd then
+    de.spawn(cmd)
+    return true
+  end
+  de.spawn("loginctl lock-session")
+  de.notify("no screen locker installed (i3lock, slock, xsecurelock...): asked logind, which locks only if xss-lock or similar is running")
+  return false
+end
+
+--- Locks, then suspends once the locker has had a moment to grab the screen.
+function de.suspend()
+  de.lock()
+  de.after(0.7, function() de.spawn("systemctl suspend") end)
+end
 
 --- de.power.set{ blank = secs, off = secs, lock = secs, lock_cmd = "..." }  (0 = never)
+--- lock_cmd = "" (or unset) uses de.power.locker().
 function de.power.set(t)
   if t.blank then
     local cmd = t.blank > 0 and string.format("xset s blank s %d %d", t.blank, t.blank) or "xset s off"
@@ -235,21 +279,43 @@ function de.power.set(t)
     local ok, out = de.util.run(cmd)
     if not ok then error("power: " .. out, 0) end
   end
+  if t.lock_cmd ~= nil then lock.cmd = t.lock_cmd end
   if t.lock ~= nil then
     if lock.timer then de.cancel(lock.timer); lock.timer = nil end
-    local secs, cmd = t.lock, t.lock_cmd or "loginctl lock-session"
+    local secs = t.lock
     if secs and secs > 0 then
+      -- Idle time from the X Screen Saver extension. The "idle" event gets
+      -- "idle" when the lock delay passes and "active" when input resumes.
       lock.timer = de.every(5, function()
         local idle = de.util.idle_ms()
         if not idle then return end
         if idle >= secs * 1000 then
-          if not lock.done then lock.done = true; de.spawn(cmd) end
-        else
+          if not lock.done then
+            lock.done = true
+            de.emit("idle", "idle")
+            -- Only a real locker: logind's lock-session would lock the host
+            -- session when mlcde runs nested (Xephyr), and it's useless otherwise.
+            if de.power.locker() then de.lock() end
+          end
+        elseif lock.done then
           lock.done = false
+          de.emit("idle", "active")
         end
       end)
     end
   end
+end
+
+--- Applies de.config{ idle = {...} } (called by mlcde after de.config).
+--- Values saved by the settings app (settings.lua) take precedence.
+function de.power._apply_idle()
+  local i = de.get_config().idle
+  local saved = (de.settings and de.settings.data and de.settings.data.power) or {}
+  local t = {}
+  if saved.lock == nil then t.lock = i.lock_after end
+  if saved.off == nil then t.off = i.dpms_after end
+  local ok, err = pcall(de.power.set, t)
+  if not ok then de.notify(tostring(err)) end
 end
 
 ------------------------------------------------------------------------
@@ -525,7 +591,7 @@ function S.state(section)
   if want("power") then
     s.power = de.power.get()
     s.power.lock = S.data.power.lock or 0
-    s.power.lock_cmd = S.data.power.lock_cmd or "loginctl lock-session"
+    s.power.lock_cmd = S.data.power.lock_cmd or ""
   end
   return s
 end
@@ -583,24 +649,30 @@ end)
 
 --- Volume widget: scroll changes it, left click mutes, right click opens sound settings.
 function de.widgets.volume(interval)
-  return {
-    name = "volume",
-    interval = interval or 5,
-    update = function()
-      if not de.audio.available() then return "" end
-      local v, muted = de.audio.volume()
-      if not v then return "" end
-      if muted then return { text = "vol mute", fg = "#6c7086" } end
-      return string.format("vol %d%%", v)
-    end,
-    on_click = function(button)
-      if button == 1 then de.audio.toggle_mute()
-      elseif button == 4 then de.audio.change(5)
-      elseif button == 5 then de.audio.change(-5)
-      elseif button == 3 then de.settings.open("sound")
-      elseif button == 2 then de.quick_settings() end
-    end,
-  }
+  local function parse(out)
+    local v = tonumber(out:match("(%d+)%%"))
+    if not v then return "" end
+    if out:match("Mute: yes") then return { text = "vol mute", fg = "#6c7086" } end
+    return string.format("vol %d%%", v)
+  end
+  -- pactl can hang when the sound server is stuck: read it in the background.
+  local w = de.widgets.async("volume",
+    "LC_ALL=C pactl get-sink-volume @DEFAULT_SINK@ 2>/dev/null; LC_ALL=C pactl get-sink-mute @DEFAULT_SINK@ 2>/dev/null",
+    interval or 5, parse)
+  local update = w.update
+  w.update = function()
+    if not de.audio.available() then return "" end
+    return update()
+  end
+  w.on_click = function(button)
+    if button == 1 then de.audio.toggle_mute()
+    elseif button == 4 then de.audio.change(5)
+    elseif button == 5 then de.audio.change(-5)
+    elseif button == 3 then de.settings.open("sound")
+    elseif button == 2 then de.quick_settings() end
+    de.bar.update("volume")
+  end
+  return w
 end
 
 --- A small menu with the common toggles and a way into the full settings.

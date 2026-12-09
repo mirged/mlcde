@@ -22,6 +22,35 @@ pub struct Colors {
     pub menu_sel_fg: u32,
 }
 
+/// `notifications = { enabled = true, timeout = 5, width = 360,
+/// position = "top_right", max_visible = 5 }`
+#[derive(Clone, Debug, PartialEq)]
+pub struct NotifyConfig {
+    /// Serve org.freedesktop.Notifications (unless another daemon does).
+    pub enabled: bool,
+    /// Seconds a popup stays when the app doesn't say (critical ones stay).
+    pub timeout: f64,
+    pub width: i32,
+    /// top_right | top_left | bottom_right | bottom_left
+    pub position: String,
+    pub max_visible: usize,
+}
+
+impl Default for NotifyConfig {
+    fn default() -> Self {
+        NotifyConfig { enabled: true, timeout: 5.0, width: 360, position: "top_right".into(), max_visible: 5 }
+    }
+}
+
+/// `wallpaper = { path = "~/wall.jpg", mode = "fill", color = "#1e1e2e" }`
+/// (or just a path). The colour defaults to `background`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Wallpaper {
+    pub path: Option<String>,
+    pub mode: crate::wallpaper::Mode,
+    pub color: Option<u32>,
+}
+
 #[derive(Clone, Debug)]
 pub struct BarConfig {
     pub enabled: bool,
@@ -33,6 +62,10 @@ pub struct BarConfig {
     pub right: Vec<String>,
     pub hide_empty_workspaces: bool,
     pub separator: String,
+    /// 1-based monitor whose bar shows the `tray` widget.
+    pub tray_monitor: u16,
+    /// Icon size in pixels; 0 = bar height - 4.
+    pub tray_icon_size: u16,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,6 +144,36 @@ pub struct ScreenshotConfig {
     pub clipboard: bool,
 }
 
+/// `idle = { lock_after = secs, dpms_after = secs, locker = "cmd" }` (issue #10).
+/// Applied by `de.power._apply_idle` (lua/settings.lua); 0 = never.
+#[derive(Clone, Debug, Default)]
+pub struct IdleConfig {
+    pub lock_after: u32,
+    pub dpms_after: u32,
+    /// None: the first installed locker (see `de.power.locker()`).
+    pub locker: Option<String>,
+}
+
+/// What `_NET_ACTIVE_WINDOW` requests from applications do (issue #13).
+/// Requests from pagers and tools (`wmctrl`, `xdotool`) are always honoured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FocusStealing {
+    Allow,
+    /// Mark the window urgent instead of switching to it.
+    Urgent,
+    Deny,
+}
+
+impl FocusStealing {
+    pub fn name(self) -> &'static str {
+        match self {
+            FocusStealing::Allow => "allow",
+            FocusStealing::Urgent => "urgent",
+            FocusStealing::Deny => "deny",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub mode: Mode,
@@ -118,7 +181,9 @@ pub struct Config {
     pub zoom: ZoomConfig,
     pub screenshot: ScreenshotConfig,
     pub compositor: CompositorConfig,
+    pub idle: IdleConfig,
     pub telemetry: bool,
+    pub notifications: NotifyConfig,
     pub telemetry_file: Option<String>,
     pub modkey: u16,
     pub border_width: u16,
@@ -128,6 +193,7 @@ pub struct Config {
     pub smart_gaps: bool,
     pub focus_follows_mouse: bool,
     pub click_to_focus: bool,
+    pub focus_stealing: FocusStealing,
     pub master_ratio: f32,
     pub master_count: usize,
     pub default_layout: String,
@@ -135,6 +201,9 @@ pub struct Config {
     pub fonts: Vec<String>,
     pub font_size: f32,
     pub background: Option<u32>,
+    pub wallpaper: Wallpaper,
+    /// Monitor rules applied at startup and on hotplug (`outputs = {...}`).
+    pub outputs: Vec<crate::outputs::Rule>,
     pub colors: Colors,
     pub bar: BarConfig,
 }
@@ -156,7 +225,9 @@ impl Default for Config {
             zoom: ZoomConfig { thumbnails: true, min_scale: 0.05, step: 1.25, animation_ms: 150, refresh_ms: 1000 },
             screenshot: ScreenshotConfig { dir: None, save: true, clipboard: true },
             compositor: CompositorConfig { backend: Backend::None, vsync: true, unredirect_fullscreen: true },
+            idle: IdleConfig::default(),
             telemetry: false,
+            notifications: NotifyConfig::default(),
             telemetry_file: None,
             modkey: keys::MOD4,
             border_width: 2,
@@ -166,6 +237,7 @@ impl Default for Config {
             smart_gaps: false,
             focus_follows_mouse: true,
             click_to_focus: true,
+            focus_stealing: FocusStealing::Urgent,
             master_ratio: 0.55,
             master_count: 1,
             default_layout: "tile".into(),
@@ -173,6 +245,8 @@ impl Default for Config {
             fonts: vec!["sans".into()],
             font_size: 14.0,
             background: Some(0x1e1e2e),
+            wallpaper: Wallpaper::default(),
+            outputs: vec![],
             colors: Colors {
                 border_normal: 0x45475a,
                 border_focus: 0x89b4fa,
@@ -199,6 +273,8 @@ impl Default for Config {
                 right: vec!["status".into()],
                 hide_empty_workspaces: false,
                 separator: String::new(),
+                tray_monitor: 1,
+                tray_icon_size: 0,
             },
         }
     }
@@ -237,6 +313,8 @@ fn string_list(v: Value) -> mlua::Result<Vec<String>> {
 /// Which parts of the running WM need refreshing after a config change.
 #[derive(Default)]
 pub struct Changes {
+    pub idle: bool,
+    pub outputs: bool,
     pub font: bool,
     pub workspaces: bool,
     pub regrab: bool,
@@ -264,6 +342,31 @@ impl Config {
                 "screenshot" => self.apply_screenshot(&table(v).map_err(err)?)?,
                 "compositor" => self.apply_compositor(&table(v).map_err(err)?)?,
                 "log" => apply_log(&table(v).map_err(err)?)?,
+                "lua_timeout" => crate::watchdog::set_limit(num(v).map_err(err)?),
+                "notifications" => {
+                    let t = table(v).map_err(err)?;
+                    let n = &mut self.notifications;
+                    for pair in t.pairs::<String, Value>() {
+                        let (k, v) = pair?;
+                        let err = |e: mlua::Error| mlua::Error::runtime(format!("notifications.{k}: {e}"));
+                        match k.as_str() {
+                            "enabled" => n.enabled = boolean(v).map_err(err)?,
+                            "timeout" => n.timeout = num(v).map_err(err)?,
+                            "width" => n.width = num(v).map_err(err)? as i32,
+                            "max_visible" => n.max_visible = num(v).map_err(err)? as usize,
+                            "position" => {
+                                let p = string(v).map_err(err)?;
+                                if !["top_right", "top_left", "bottom_right", "bottom_left"].contains(&p.as_str()) {
+                                    return Err(err(mlua::Error::runtime(format!(
+                                        "'{p}' (top_right|top_left|bottom_right|bottom_left)"
+                                    ))));
+                                }
+                                n.position = p;
+                            }
+                            _ => return Err(mlua::Error::runtime(format!("unknown notifications option '{k}'"))),
+                        }
+                    }
+                }
                 "telemetry" => self.telemetry = boolean(v).map_err(err)?,
                 "telemetry_file" => self.telemetry_file = Some(string(v).map_err(err)?),
                 "modkey" => {
@@ -283,6 +386,18 @@ impl Config {
                 "smart_gaps" => self.smart_gaps = boolean(v).map_err(err)?,
                 "focus_follows_mouse" => self.focus_follows_mouse = boolean(v).map_err(err)?,
                 "click_to_focus" => self.click_to_focus = boolean(v).map_err(err)?,
+                "focus_stealing" => {
+                    self.focus_stealing = match string(v).map_err(err)?.as_str() {
+                        "allow" => FocusStealing::Allow,
+                        "urgent" => FocusStealing::Urgent,
+                        "deny" => FocusStealing::Deny,
+                        o => {
+                            return Err(mlua::Error::runtime(format!(
+                                "config.focus_stealing: '{o}' (allow|urgent|deny)"
+                            )));
+                        }
+                    }
+                }
                 "master_ratio" => self.master_ratio = num(v).map_err(err)? as f32,
                 "master_count" => self.master_count = num(v).map_err(err)? as usize,
                 "default_layout" | "layout" => self.default_layout = string(v).map_err(err)?,
@@ -307,6 +422,15 @@ impl Config {
                         Value::Nil | Value::Boolean(false) => None,
                         v => Some(color(v).map_err(err)?),
                     }
+                }
+                "wallpaper" => self.wallpaper = parse_wallpaper(v).map_err(err)?,
+                "idle" => {
+                    self.apply_idle(&table(v).map_err(err)?)?;
+                    ch.idle = true;
+                }
+                "outputs" => {
+                    self.outputs = parse_output_rules(&table(v).map_err(err)?)?;
+                    ch.outputs = true;
                 }
                 "colors" => self.apply_colors(&table(v).map_err(err)?)?,
                 "bar" => self.apply_bar(&table(v).map_err(err)?)?,
@@ -392,6 +516,26 @@ impl Config {
         Ok(())
     }
 
+    fn apply_idle(&mut self, t: &Table) -> mlua::Result<()> {
+        let c = &mut self.idle;
+        for pair in t.pairs::<String, Value>() {
+            let (k, v) = pair?;
+            let err = |e: mlua::Error| mlua::Error::runtime(format!("idle.{k}: {e}"));
+            match k.as_str() {
+                "lock_after" => c.lock_after = num(v).map_err(err)?.max(0.0) as u32,
+                "dpms_after" => c.dpms_after = num(v).map_err(err)?.max(0.0) as u32,
+                "locker" => {
+                    c.locker = match v {
+                        Value::Nil | Value::Boolean(false) => None,
+                        v => Some(string(v).map_err(err)?).filter(|s| !s.trim().is_empty()),
+                    }
+                }
+                _ => return Err(mlua::Error::runtime(format!("unknown idle option '{k}'"))),
+            }
+        }
+        Ok(())
+    }
+
     fn apply_screenshot(&mut self, t: &Table) -> mlua::Result<()> {
         let s = &mut self.screenshot;
         for pair in t.pairs::<String, Value>() {
@@ -465,6 +609,19 @@ impl Config {
         c.set("vsync", self.compositor.vsync)?;
         c.set("unredirect_fullscreen", self.compositor.unredirect_fullscreen)?;
         t.set("compositor", c)?;
+        let i = lua.create_table()?;
+        i.set("lock_after", self.idle.lock_after)?;
+        i.set("dpms_after", self.idle.dpms_after)?;
+        i.set("locker", self.idle.locker.clone())?;
+        t.set("idle", i)?;
+        t.set("lua_timeout", crate::watchdog::limit())?;
+        let n = lua.create_table()?;
+        n.set("enabled", self.notifications.enabled)?;
+        n.set("timeout", self.notifications.timeout)?;
+        n.set("width", self.notifications.width)?;
+        n.set("position", self.notifications.position.clone())?;
+        n.set("max_visible", self.notifications.max_visible)?;
+        t.set("notifications", n)?;
         t.set("telemetry", self.telemetry)?;
         t.set("border_width", self.border_width)?;
         t.set("gap_inner", self.gap_inner)?;
@@ -473,6 +630,7 @@ impl Config {
         t.set("smart_gaps", self.smart_gaps)?;
         t.set("focus_follows_mouse", self.focus_follows_mouse)?;
         t.set("click_to_focus", self.click_to_focus)?;
+        t.set("focus_stealing", self.focus_stealing.name())?;
         t.set("master_ratio", self.master_ratio)?;
         t.set("master_count", self.master_count)?;
         t.set("default_layout", self.default_layout.clone())?;
@@ -483,6 +641,15 @@ impl Config {
             Some(c) => t.set("background", hex(c))?,
             None => t.set("background", false)?,
         }
+        let wp = lua.create_table()?;
+        if let Some(p) = &self.wallpaper.path {
+            wp.set("path", p.clone())?;
+        }
+        wp.set("mode", self.wallpaper.mode.name())?;
+        if let Some(c) = self.wallpaper.color {
+            wp.set("color", hex(c))?;
+        }
+        t.set("wallpaper", wp)?;
         let c = &self.colors;
         let col = lua.create_table()?;
         for (k, v) in [
@@ -515,6 +682,8 @@ impl Config {
         bar.set("right", b.right.clone())?;
         bar.set("hide_empty_workspaces", b.hide_empty_workspaces)?;
         bar.set("separator", b.separator.clone())?;
+        bar.set("tray_monitor", b.tray_monitor)?;
+        bar.set("tray_icon_size", b.tray_icon_size)?;
         t.set("bar", bar)?;
         Ok(t)
     }
@@ -540,11 +709,76 @@ impl Config {
                 "right" => b.right = string_list(v).map_err(err)?,
                 "hide_empty_workspaces" => b.hide_empty_workspaces = boolean(v).map_err(err)?,
                 "separator" => b.separator = string(v).map_err(err)?,
+                "tray_monitor" => b.tray_monitor = (num(v).map_err(err)? as u16).max(1),
+                "tray_icon_size" => b.tray_icon_size = num(v).map_err(err)? as u16,
                 _ => return Err(mlua::Error::runtime(format!("unknown bar option '{k}'"))),
             }
         }
         Ok(())
     }
+}
+
+/// `wallpaper = "~/wall.png"`, `wallpaper = { path, mode, color }`, or
+/// `false`/`nil` for none.
+fn parse_wallpaper(v: Value) -> mlua::Result<Wallpaper> {
+    let mut w = Wallpaper::default();
+    match v {
+        Value::Nil | Value::Boolean(false) => {}
+        Value::String(s) => w.path = Some(s.to_str()?.to_string()).filter(|p| !p.is_empty()),
+        Value::Table(t) => {
+            for pair in t.pairs::<String, Value>() {
+                let (k, v) = pair?;
+                match k.as_str() {
+                    "path" => w.path = Some(string(v)?).filter(|p| !p.is_empty()),
+                    "mode" => w.mode = crate::wallpaper::Mode::parse(&string(v)?).map_err(mlua::Error::runtime)?,
+                    "color" => w.color = Some(color(v)?),
+                    _ => return Err(mlua::Error::runtime(format!("unknown wallpaper option '{k}'"))),
+                }
+            }
+        }
+        _ => return Err(mlua::Error::runtime("expected a path or a table")),
+    }
+    Ok(w)
+}
+
+/// `outputs = { ["HDMI-1-0"] = { mode = "auto" | "2560x1440", rate = 240,
+/// right_of = "eDP-1" (or left_of/above/below, or x and y), rotation = "left",
+/// primary = true, enabled = false } }`
+fn parse_output_rules(t: &Table) -> mlua::Result<Vec<crate::outputs::Rule>> {
+    use crate::outputs::{Rule, Side};
+    let mut rules = vec![];
+    for pair in t.pairs::<String, Table>() {
+        let (name, o) = pair.map_err(|e| mlua::Error::runtime(format!("outputs: expected [name] = {{...}}: {e}")))?;
+        let e = |m: String| mlua::Error::runtime(format!("outputs[\"{name}\"]: {m}"));
+        // reuse de.output.set's parser for the common fields
+        let auto = o.get::<Option<String>>("mode")?.is_some_and(|m| m == "auto");
+        let spec = o.clone();
+        if auto {
+            spec.set("mode", Value::Nil)?;
+        }
+        spec.set("name", name.clone())?;
+        let mut place = None;
+        for (k, side) in
+            [("right_of", Side::RightOf), ("left_of", Side::LeftOf), ("above", Side::Above), ("below", Side::Below)]
+        {
+            if let Some(other) = o.get::<Option<String>>(k)? {
+                if place.is_some() {
+                    return Err(e("give only one of right_of, left_of, above, below".into()));
+                }
+                place = Some((side, other));
+                spec.set(k, Value::Nil)?;
+            }
+        }
+        for (k, _) in spec.pairs::<String, Value>().flatten() {
+            if !["name", "mode", "w", "h", "rate", "x", "y", "rotation", "primary", "enabled"].contains(&k.as_str()) {
+                return Err(e(format!("unknown option '{k}'")));
+            }
+        }
+        let want = crate::lua_api::parse_want(&spec).map_err(|x| e(x.to_string()))?;
+        rules.push(Rule { want, place });
+    }
+    rules.sort_by(|a, b| a.want.name.cmp(&b.want.name));
+    Ok(rules)
 }
 
 fn num(v: Value) -> mlua::Result<f64> {

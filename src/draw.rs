@@ -1,19 +1,42 @@
-//! Minimal software rendering: anti-aliased text via ab_glyph into a pixel
+//! Minimal software rendering: anti-aliased, shaped text into a pixel
 //! buffer, which is then uploaded with PutImage. No cairo/xft/pango needed.
+//!
+//! Text goes through bidi reordering (unicode-bidi), font fallback per
+//! grapheme cluster (unicode-segmentation, fontconfig for characters no
+//! configured font has), shaping (rustybuzz: kerning, ligatures, combining
+//! marks, Arabic joining...) and rasterisation (ab_glyph), with colour
+//! bitmap glyphs (emoji) from PNG strikes (issue #14).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
-use ab_glyph::{Font as _, FontVec, PxScale, ScaleFont, point};
+use ab_glyph::{Font as _, FontVec, GlyphId, PxScale, ScaleFont, point};
+use unicode_segmentation::UnicodeSegmentation;
 
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{ConnectionExt, Gcontext, ImageFormat, Window};
 
+/// Fonts found through fontconfig for characters no configured font covers.
+const MAX_FACES: usize = 12;
+/// The caches are cleared when they grow past these sizes.
+const GLYPH_CACHE_MAX: usize = 4096;
+const SHAPE_CACHE_MAX: usize = 512;
+
 pub struct Font {
     faces: Vec<FontVec>,
     scales: Vec<PxScale>,
+    /// Font files loaded, so a fallback isn't loaded twice.
+    paths: Vec<String>,
+    /// Em size in pixels.
+    size: f32,
     pub ascent: i32,
     pub height: i32,
-    cache: HashMap<char, Glyph>,
+    glyphs: HashMap<(usize, u16), Rc<Glyph>>,
+    shaped: HashMap<String, Rc<Shaped>>,
+    /// Characters fontconfig was already asked about.
+    asked: HashSet<char>,
+    /// The colour emoji font, once looked for (None inside: there is none).
+    emoji: Option<Option<usize>>,
 }
 
 struct Glyph {
@@ -22,8 +45,29 @@ struct Glyph {
     top: i32,
     w: usize,
     h: usize,
-    advance: f32,
-    bitmap: Vec<u8>,
+    bitmap: Bitmap,
+}
+
+enum Bitmap {
+    /// Coverage, drawn in the text colour.
+    Mask(Vec<u8>),
+    /// 0xAARRGGBB (emoji).
+    Color(Vec<u32>),
+}
+
+/// A glyph placed on the line: pen offset from the start, in pixels.
+#[derive(Clone, Copy)]
+struct Placed {
+    face: usize,
+    id: u16,
+    x: f32,
+    /// Downwards.
+    y: f32,
+}
+
+struct Shaped {
+    glyphs: Vec<Placed>,
+    width: f32,
 }
 
 fn resolve_font_path(name: &str) -> Option<String> {
@@ -41,9 +85,32 @@ fn scale_for(f: &FontVec, size: f32) -> PxScale {
     PxScale::from(size * f.height_unscaled() / upem)
 }
 
+/// Characters that don't need a glyph of their own for a font to be usable
+/// for a cluster (joiners, variation selectors).
+/// Clusters to draw with a colour emoji font when there is one, rather than
+/// a text font's monochrome glyph.
+fn is_emoji(cluster: &str) -> bool {
+    cluster.chars().any(|c| matches!(c, '\u{FE0F}' | '\u{1F000}'..='\u{1FAFF}' | '\u{E0020}'..='\u{E007F}'))
+}
+
+fn ignorable(c: char) -> bool {
+    matches!(c, '\u{200C}' | '\u{200D}' | '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}')
+}
+
 impl Font {
     pub fn load(names: &[String], size: f32) -> Result<Font, String> {
-        let mut faces = vec![];
+        let mut font = Font {
+            faces: vec![],
+            scales: vec![],
+            paths: vec![],
+            size,
+            ascent: 0,
+            height: 0,
+            glyphs: HashMap::new(),
+            shaped: HashMap::new(),
+            asked: HashSet::new(),
+            emoji: None,
+        };
         let mut tried = vec![];
         let fallbacks = ["sans".to_string(), "monospace".to_string()];
         for name in names.iter().chain(if names.is_empty() { fallbacks.iter() } else { [].iter() }) {
@@ -51,82 +118,276 @@ impl Font {
                 tried.push(format!("{name}: not found"));
                 continue;
             };
-            match std::fs::read(&path)
-                .map_err(|e| e.to_string())
-                .and_then(|b| FontVec::try_from_vec(b).map_err(|e| e.to_string()))
-            {
-                Ok(f) => faces.push(f),
-                Err(e) => tried.push(format!("{path}: {e}")),
+            if let Err(e) = font.add_face(&path) {
+                tried.push(format!("{path}: {e}"));
             }
         }
-        if faces.is_empty() {
+        if font.faces.is_empty() {
             return Err(format!("no usable font ({})", tried.join("; ")));
         }
-        let scales: Vec<PxScale> = faces.iter().map(|f| scale_for(f, size)).collect();
-        let primary = faces[0].as_scaled(scales[0]);
+        let primary = font.faces[0].as_scaled(font.scales[0]);
         let (ascent, descent) = (primary.ascent(), primary.descent());
-        Ok(Font {
-            faces,
-            scales,
-            ascent: ascent.ceil() as i32,
-            height: (ascent - descent).ceil() as i32,
-            cache: HashMap::new(),
-        })
+        font.ascent = ascent.ceil() as i32;
+        font.height = (ascent - descent).ceil() as i32;
+        Ok(font)
     }
 
-    fn glyph(&mut self, c: char) -> &Glyph {
-        let faces = &self.faces;
-        let scales = &self.scales;
-        self.cache.entry(c).or_insert_with(|| {
-            let fi = faces.iter().position(|f| f.glyph_id(c).0 != 0).unwrap_or(0);
-            let font = faces[fi].as_scaled(scales[fi]);
-            let id = font.glyph_id(c);
-            let advance = font.h_advance(id);
-            let glyph = id.with_scale_and_position(scales[fi], point(0.0, 0.0));
-            match faces[fi].outline_glyph(glyph) {
-                Some(og) => {
-                    let b = og.px_bounds();
-                    let (w, h) = (b.width() as usize, b.height() as usize);
-                    let mut bitmap = vec![0u8; w * h];
-                    og.draw(|x, y, cov| {
-                        let i = y as usize * w + x as usize;
-                        if i < bitmap.len() {
-                            bitmap[i] = (cov.clamp(0.0, 1.0) * 255.0) as u8;
-                        }
-                    });
-                    Glyph { xmin: b.min.x as i32, top: b.min.y as i32, w, h, advance, bitmap }
-                }
-                None => Glyph { xmin: 0, top: 0, w: 0, h: 0, advance, bitmap: vec![] },
+    fn add_face(&mut self, path: &str) -> Result<usize, String> {
+        if let Some(i) = self.paths.iter().position(|p| p == path) {
+            return Ok(i);
+        }
+        let f = std::fs::read(path)
+            .map_err(|e| e.to_string())
+            .and_then(|b| FontVec::try_from_vec(b).map_err(|e| e.to_string()))?;
+        self.scales.push(scale_for(&f, self.size));
+        self.faces.push(f);
+        self.paths.push(path.to_string());
+        Ok(self.faces.len() - 1)
+    }
+
+    fn covers(&self, fi: usize, cluster: &str) -> bool {
+        cluster.chars().filter(|&c| !ignorable(c)).all(|c| self.faces[fi].glyph_id(c).0 != 0)
+    }
+
+    /// The face to draw a grapheme cluster with: the first that has all its
+    /// characters, else one fontconfig suggests for it, else the first face
+    /// that has its base character, else the primary face.
+    fn face_for(&mut self, cluster: &str) -> usize {
+        if is_emoji(cluster)
+            && let Some(fi) = self.emoji_face()
+            && self.covers(fi, cluster)
+        {
+            return fi;
+        }
+        if let Some(fi) = (0..self.faces.len()).find(|&fi| self.covers(fi, cluster)) {
+            return fi;
+        }
+        let Some(base) = cluster.chars().find(|&c| !ignorable(c) && !c.is_control()) else { return 0 };
+        if self.faces.len() < MAX_FACES && self.asked.insert(base) {
+            let pattern = format!(":charset={:x}", base as u32);
+            if let Some(path) = resolve_font_path(&pattern)
+                && let Ok(fi) = self.add_face(&path)
+                && self.covers(fi, cluster)
+            {
+                crate::log::debug!("draw", "font fallback for U+{:04X}: {path}", base as u32);
+                return fi;
             }
-        })
+        }
+        (0..self.faces.len()).find(|&fi| self.faces[fi].glyph_id(base).0 != 0).unwrap_or(0)
+    }
+
+    fn emoji_face(&mut self) -> Option<usize> {
+        if self.emoji.is_none() {
+            let found = resolve_font_path("emoji:color=true")
+                .and_then(|p| self.add_face(&p).ok())
+                .filter(|&fi| self.faces[fi].glyph_id('😀').0 != 0);
+            self.emoji = Some(found);
+        }
+        self.emoji.flatten()
+    }
+
+    fn shape(&mut self, text: &str) -> Rc<Shaped> {
+        if let Some(s) = self.shaped.get(text) {
+            return s.clone();
+        }
+        let mut glyphs = vec![];
+        let mut pen = 0.0;
+        if !text.is_empty() {
+            let bidi = unicode_bidi::BidiInfo::new(text, None);
+            for para in &bidi.paragraphs {
+                let (levels, runs) = bidi.visual_runs(para, para.range.clone());
+                for run in runs {
+                    let rtl = levels[run.start].is_rtl();
+                    let sub = &text[run.clone()];
+                    // consecutive clusters drawn with the same face are shaped together
+                    let mut segs: Vec<(usize, std::ops::Range<usize>)> = vec![];
+                    for (off, g) in sub.grapheme_indices(true) {
+                        if g.chars().all(|c| c == '\n' || c == '\r') {
+                            continue;
+                        }
+                        let fi = self.face_for(g);
+                        match segs.last_mut() {
+                            Some((f, r)) if *f == fi && r.end == off => r.end = off + g.len(),
+                            _ => segs.push((fi, off..off + g.len())),
+                        }
+                    }
+                    if rtl {
+                        segs.reverse();
+                    }
+                    for (fi, r) in segs {
+                        pen = self.shape_segment(fi, &sub[r], rtl, pen, &mut glyphs);
+                    }
+                }
+            }
+        }
+        let s = Rc::new(Shaped { glyphs, width: pen });
+        if self.shaped.len() >= SHAPE_CACHE_MAX {
+            self.shaped.clear();
+        }
+        self.shaped.insert(text.to_string(), s.clone());
+        s
+    }
+
+    fn shape_segment(&self, fi: usize, s: &str, rtl: bool, mut pen: f32, out: &mut Vec<Placed>) -> f32 {
+        let font = &self.faces[fi];
+        #[cfg(feature = "shaping")]
+        if let Some(face) = rustybuzz::Face::from_slice(font.font_data(), 0) {
+            return self.shape_with(&face, fi, s, rtl, pen, out);
+        }
+        // Not shaping: one glyph per character, in visual order.
+        let sf = font.as_scaled(self.scales[fi]);
+        let chars: Vec<char> = if rtl { s.chars().rev().collect() } else { s.chars().collect() };
+        for c in chars {
+            let id = font.glyph_id(c);
+            out.push(Placed { face: fi, id: id.0, x: pen, y: 0.0 });
+            pen += sf.h_advance(id);
+        }
+        pen
+    }
+
+    #[cfg(feature = "shaping")]
+    fn shape_with(
+        &self,
+        face: &rustybuzz::Face,
+        fi: usize,
+        s: &str,
+        rtl: bool,
+        mut pen: f32,
+        out: &mut Vec<Placed>,
+    ) -> f32 {
+        let sf = self.faces[fi].as_scaled(self.scales[fi]);
+        let mut buf = rustybuzz::UnicodeBuffer::new();
+        buf.push_str(s);
+        buf.set_direction(if rtl { rustybuzz::Direction::RightToLeft } else { rustybuzz::Direction::LeftToRight });
+        buf.guess_segment_properties();
+        let gb = rustybuzz::shape(face, &[], buf);
+        let (hx, vy) = (sf.h_scale_factor(), sf.v_scale_factor());
+        for (info, pos) in gb.glyph_infos().iter().zip(gb.glyph_positions()) {
+            out.push(Placed {
+                face: fi,
+                id: info.glyph_id as u16,
+                x: pen + pos.x_offset as f32 * hx,
+                y: -(pos.y_offset as f32) * vy,
+            });
+            pen += pos.x_advance as f32 * hx;
+        }
+        pen
+    }
+
+    fn glyph(&mut self, face: usize, id: u16) -> Rc<Glyph> {
+        if let Some(g) = self.glyphs.get(&(face, id)) {
+            return g.clone();
+        }
+        let g = Rc::new(self.rasterize(face, GlyphId(id)));
+        if self.glyphs.len() >= GLYPH_CACHE_MAX {
+            self.glyphs.clear();
+        }
+        self.glyphs.insert((face, id), g.clone());
+        g
+    }
+
+    fn rasterize(&self, fi: usize, id: GlyphId) -> Glyph {
+        let font = &self.faces[fi];
+        let glyph = id.with_scale_and_position(self.scales[fi], point(0.0, 0.0));
+        if let Some(og) = font.outline_glyph(glyph) {
+            let b = og.px_bounds();
+            let (w, h) = (b.width() as usize, b.height() as usize);
+            let mut bitmap = vec![0u8; w * h];
+            og.draw(|x, y, cov| {
+                let i = y as usize * w + x as usize;
+                if i < bitmap.len() {
+                    bitmap[i] = (cov.clamp(0.0, 1.0) * 255.0) as u8;
+                }
+            });
+            return Glyph { xmin: b.min.x as i32, top: b.min.y as i32, w, h, bitmap: Bitmap::Mask(bitmap) };
+        }
+        self.color_glyph(fi, id).unwrap_or(Glyph { xmin: 0, top: 0, w: 0, h: 0, bitmap: Bitmap::Mask(vec![]) })
+    }
+
+    /// A bitmap glyph (CBDT/sbix PNG strike, e.g. Noto Color Emoji), scaled
+    /// to the em size and centred on the line.
+    fn color_glyph(&self, fi: usize, id: GlyphId) -> Option<Glyph> {
+        let img = self.faces[fi].glyph_raster_image2(id, self.size.round().max(1.0) as u16)?;
+        if !matches!(img.format, ab_glyph::GlyphImageFormat::Png) {
+            return None;
+        }
+        let mut dec = png::Decoder::new(std::io::Cursor::new(img.data));
+        dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+        let mut r = dec.read_info().ok()?;
+        let mut buf = vec![0; r.output_buffer_size()?];
+        let info = r.next_frame(&mut buf).ok()?;
+        let (sw, sh) = (info.width as usize, info.height as usize);
+        let ch = match info.color_type {
+            png::ColorType::Rgba => 4,
+            png::ColorType::Rgb => 3,
+            png::ColorType::GrayscaleAlpha => 2,
+            png::ColorType::Grayscale => 1,
+            _ => return None,
+        };
+        let k = self.size / img.pixels_per_em.max(1) as f32;
+        let (w, h) = (((sw as f32 * k).round() as usize).max(1), ((sh as f32 * k).round() as usize).max(1));
+        // box filter: average the source pixels each target pixel covers
+        let mut px = vec![0u32; w * h];
+        for y in 0..h {
+            let (y0, y1) = (y * sh / h, ((y + 1) * sh / h).max(y * sh / h + 1).min(sh));
+            for x in 0..w {
+                let (x0, x1) = (x * sw / w, ((x + 1) * sw / w).max(x * sw / w + 1).min(sw));
+                let mut acc = [0u32; 4];
+                for sy in y0..y1 {
+                    for sx in x0..x1 {
+                        let p = &buf[(sy * sw + sx) * ch..(sy * sw + sx) * ch + ch];
+                        let (r, g, b, a) = match ch {
+                            4 => (p[0], p[1], p[2], p[3]),
+                            3 => (p[0], p[1], p[2], 255),
+                            2 => (p[0], p[0], p[0], p[1]),
+                            _ => (p[0], p[0], p[0], 255),
+                        };
+                        let a32 = a as u32;
+                        acc[0] += r as u32 * a32;
+                        acc[1] += g as u32 * a32;
+                        acc[2] += b as u32 * a32;
+                        acc[3] += a32;
+                    }
+                }
+                let n = ((y1 - y0) * (x1 - x0)) as u32;
+                if acc[3] > 0 {
+                    let c = |v: u32| (v / acc[3]).min(255);
+                    px[y * w + x] = ((acc[3] / n) << 24) | (c(acc[0]) << 16) | (c(acc[1]) << 8) | c(acc[2]);
+                }
+            }
+        }
+        let top = (self.height - h as i32) / 2 - self.ascent;
+        Some(Glyph { xmin: 0, top, w, h, bitmap: Bitmap::Color(px) })
     }
 
     pub fn text_width(&mut self, text: &str) -> i32 {
-        let mut w = 0.0;
-        for c in text.chars() {
-            w += self.glyph(c).advance;
-        }
-        w.ceil() as i32
+        self.shape(text).width.ceil() as i32
     }
 
-    /// Truncates `text` with an ellipsis so it fits in `max` pixels.
+    /// Truncates `text` with an ellipsis so it fits in `max` pixels, cutting
+    /// only between grapheme clusters.
     pub fn truncate(&mut self, text: &str, max: i32) -> String {
         if self.text_width(text) <= max {
             return text.to_string();
         }
         let ell = self.text_width("…");
-        let mut w = 0.0;
-        let mut out = String::new();
-        for c in text.chars() {
-            let a = self.glyph(c).advance;
-            if (w + a).ceil() as i32 + ell > max {
-                break;
+        let cuts: Vec<usize> = text.grapheme_indices(true).map(|(i, _)| i).collect();
+        // the longest prefix, ending between clusters, that fits with the
+        // ellipsis (widths grow with the prefix, near enough); cuts[hi] or the
+        // whole text is known not to fit
+
+        let (mut lo, mut hi) = (0, cuts.len());
+        while lo + 1 < hi {
+            let mid = (lo + hi) / 2;
+            if self.text_width(&text[..cuts[mid]]) + ell <= max {
+                lo = mid;
+            } else {
+                hi = mid;
             }
-            w += a;
-            out.push(c);
         }
-        out.push('…');
-        out
+        // cuts[0] = 0: at worst only the ellipsis is left
+        let end = cuts.get(lo).copied().unwrap_or(0);
+        format!("{}…", text[..end].trim_end())
     }
 }
 
@@ -137,7 +398,7 @@ pub struct Canvas {
 }
 
 #[inline]
-fn blend(dst: u32, src: u32, a: u32) -> u32 {
+pub fn blend(dst: u32, src: u32, a: u32) -> u32 {
     let mix = |sh: u32| {
         let d = (dst >> sh) & 0xff;
         let s = (src >> sh) & 0xff;
@@ -170,11 +431,11 @@ impl Canvas {
     /// Draws text whose line box starts at `top`. Returns the advance.
     pub fn text_at(&mut self, font: &mut Font, x: i32, top: i32, text: &str, fg: u32) -> i32 {
         let baseline = top + font.ascent;
-        let mut pen = x as f32;
-        for c in text.chars() {
-            let g = font.glyph(c);
-            let gx = pen.round() as i32 + g.xmin;
-            let gy = baseline + g.top;
+        let shaped = font.shape(text);
+        for p in &shaped.glyphs {
+            let g = font.glyph(p.face, p.id);
+            let gx = (x as f32 + p.x).round() as i32 + g.xmin;
+            let gy = baseline + p.y.round() as i32 + g.top;
             for row in 0..g.h {
                 let py = gy + row as i32;
                 if py < 0 || py >= self.h as i32 {
@@ -185,17 +446,22 @@ impl Canvas {
                     if pxx < 0 || pxx >= self.w as i32 {
                         continue;
                     }
-                    let a = g.bitmap[row * g.w + col] as u32;
+                    let (c, a) = match &g.bitmap {
+                        Bitmap::Mask(m) => (fg, m[row * g.w + col] as u32),
+                        Bitmap::Color(px) => {
+                            let v = px[row * g.w + col];
+                            (v & 0xff_ffff, v >> 24)
+                        }
+                    };
                     if a == 0 {
                         continue;
                     }
                     let i = py as usize * self.w + pxx as usize;
-                    self.px[i] = blend(self.px[i], fg, a);
+                    self.px[i] = blend(self.px[i], c, a);
                 }
             }
-            pen += g.advance;
         }
-        (pen - x as f32).ceil() as i32
+        shaped.width.ceil() as i32
     }
 
     /// Fills a rectangle with `color` at opacity `a` (0..=255).
@@ -273,5 +539,87 @@ impl Canvas {
                 &bytes,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Needs fontconfig and a "sans" font; skipped (passes) without them.
+    fn font() -> Option<Font> {
+        Font::load(&["sans".into()], 16.0).ok()
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn combining_marks_and_kerning() {
+        let Some(mut f) = font() else { return };
+        // e + COMBINING ACUTE takes the space of one letter
+        assert_eq!(f.text_width("e\u{301}"), f.text_width("e"));
+        // shaping applies kerning: "AV" is tighter than its letters apart
+        assert!(f.text_width("AV") <= f.text_width("A") + f.text_width("V"));
+    }
+
+    #[test]
+    fn rtl_and_arabic_joining() {
+        let Some(mut f) = font() else { return };
+        let he = f.shape("שלום");
+        assert_eq!(he.glyphs.len(), 4);
+        // visual order: the first logical letter (shin) ends up rightmost
+        let shin = f.shape("ש").glyphs[0].id;
+        let last = he.glyphs.iter().max_by(|a, b| a.x.total_cmp(&b.x)).unwrap();
+        assert_eq!(last.id, shin);
+        // and of two words, the first is on the right
+        let two = f.shape("שלום עולם");
+        let shin_x = two.glyphs.iter().find(|g| g.id == shin).unwrap().x;
+        assert!(two.glyphs.iter().all(|g| g.x <= shin_x));
+        // Arabic letters join: shaped glyphs differ from the isolated forms
+        let word: Vec<u16> = f.shape("سلم").glyphs.iter().map(|g| g.id).collect();
+        let alone: Vec<u16> = "سلم".chars().map(|c| f.shape(&c.to_string()).glyphs[0].id).collect();
+        if cfg!(feature = "shaping") && f.faces.iter().any(|x| x.glyph_id('س').0 != 0) {
+            assert_ne!(word.iter().rev().copied().collect::<Vec<_>>(), alone);
+        }
+    }
+
+    #[test]
+    fn truncate_keeps_clusters() {
+        let Some(mut f) = font() else { return };
+        let text = "ab👍🏽cd e\u{301}f";
+        for max in 0..f.text_width(text) + 2 {
+            let t = f.truncate(text, max);
+            let body = t.strip_suffix('…').unwrap_or(&t);
+            assert!(text.starts_with(body), "{t:?}");
+            assert!(text[body.len()..].is_empty() || text.is_char_boundary(body.len()));
+            // never ends inside a cluster
+            assert!(
+                body.is_empty() || text.grapheme_indices(true).any(|(i, g)| i + g.len() == body.len()),
+                "split a cluster: {t:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn caches_are_bounded() {
+        let Some(mut f) = font() else { return };
+        for i in 0..SHAPE_CACHE_MAX + 10 {
+            f.text_width(&i.to_string());
+        }
+        assert!(f.shaped.len() <= SHAPE_CACHE_MAX);
+    }
+
+    #[test]
+    fn color_emoji() {
+        let Some(mut f) = font() else { return };
+        if f.emoji_face().is_none() {
+            return; // no colour emoji font installed
+        }
+        let s = f.shape("😀");
+        let p = s.glyphs[0];
+        let g = f.glyph(p.face, p.id);
+        assert!(matches!(g.bitmap, Bitmap::Color(_)) && g.w > 8 && g.w <= 24, "{}x{}", g.w, g.h);
+        // a skin-tone sequence is one glyph
+        #[cfg(feature = "shaping")]
+        assert_eq!(f.shape("👍🏽").glyphs.len(), 1);
     }
 }

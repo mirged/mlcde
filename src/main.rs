@@ -1,20 +1,30 @@
 mod app;
+mod apps;
 mod bar;
+mod comp_proc;
 mod compositor;
 mod config;
+mod dbus;
 mod draw;
+mod gamemode;
 mod input;
 mod ipc;
 mod keys;
+mod latency;
 mod layout;
 mod log;
 mod lua_api;
 mod menu;
+mod notify;
 mod outputs;
+mod procs;
 mod settings;
 mod shot;
 mod telemetry;
 mod thumbs;
+mod tray;
+mod wallpaper;
+mod watchdog;
 mod wm;
 mod world;
 mod zoom;
@@ -29,13 +39,15 @@ USAGE:
     mlcde [-c FILE]            start the window manager
     mlcde msg <lua code>       evaluate Lua in the running instance ('-' reads stdin)
     mlcde default-config       print the built-in default config
+    mlcde lua-stubs            print LuaLS type stubs for the de API (editor completion)
     mlcde config-path          print where the config is looked up
-    mlcde screenshot [MODE] [-o FILE] [--no-save] [--no-clipboard]
+    mlcde screenshot [MODE] [-o FILE] [-d SECS] [--no-save] [--no-clipboard]
                                take a screenshot in the running instance; MODE is
                                region (default: drag an area or click a window),
                                window, monitor or screen
     mlcde settings [PANEL]     open the settings window (sound, mouse, monitors,
                                keyboard, appearance, power)
+    mlcde stats                main-loop latency of the running instance
     mlcde telemetry-report [FILE]
                                compare classic vs tectonic mode from the telemetry log
 
@@ -84,6 +96,23 @@ fn main() {
                 print!("{}", app::DEFAULT_CONFIG);
                 return;
             }
+            // internal: the GL compositor's own process (#38)
+            "compositor-child" => {
+                let rest: Vec<String> = args.collect();
+                std::process::exit(comp_proc::child_main(&rest));
+            }
+            "stats" => {
+                match ipc::request("return de.debug.stats_text()") {
+                    Ok(out) if out.starts_with("error: ") => die(&out),
+                    Ok(out) => print!("{out}"),
+                    Err(e) => die(&e),
+                }
+                return;
+            }
+            "lua-stubs" => {
+                print!("{}", include_str!("../lua/types/de.lua"));
+                return;
+            }
             "telemetry-report" => {
                 match telemetry::report(args.next().map(PathBuf::from)) {
                     Ok(r) => print!("{r}"),
@@ -92,7 +121,17 @@ fn main() {
                 return;
             }
             "screenshot" => {
-                let code = screenshot_call(args.collect()).unwrap_or_else(|e| die(&e));
+                let args: Vec<String> = args.collect();
+                // a delayed capture takes that much longer to appear
+                let delay = args
+                    .iter()
+                    .position(|a| a == "-d" || a == "--delay")
+                    .and_then(|i| args.get(i + 1))
+                    .and_then(|d| d.parse::<f64>().ok())
+                    .filter(|d| d.is_finite() && *d > 0.0)
+                    .unwrap_or(0.0)
+                    .min(3600.0);
+                let code = screenshot_call(args).unwrap_or_else(|e| die(&e));
                 let out = ipc::request(&code).unwrap_or_else(|e| die(&e));
                 if out.starts_with("error: ") {
                     eprintln!("{out}");
@@ -102,7 +141,7 @@ fn main() {
                 // file (written atomically) so `mlcde screenshot -o f && use f` works.
                 if out.starts_with('/') {
                     let p = PathBuf::from(&out);
-                    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                    let until = std::time::Instant::now() + std::time::Duration::from_secs_f64(10.0 + delay);
                     while !p.exists() && std::time::Instant::now() < until {
                         std::thread::sleep(std::time::Duration::from_millis(10));
                     }
@@ -149,6 +188,11 @@ fn screenshot_call(args: Vec<String>) -> Result<String, String> {
                 fields.push(format!("file = {}", quote(&p.to_string_lossy())));
             }
             "--no-save" => fields.push("save = false".into()),
+            "-d" | "--delay" => {
+                let d = it.next().ok_or("screenshot: --delay needs seconds")?;
+                let secs: f64 = d.parse().map_err(|_| format!("screenshot: --delay: '{d}' isn't a number"))?;
+                fields.push(format!("delay = {secs}"));
+            }
             "--no-clipboard" => fields.push("clipboard = false".into()),
             "--clipboard" => fields.push("clipboard = true".into()),
             m if !m.starts_with('-') => fields.push(format!("mode = {}", quote(m))),

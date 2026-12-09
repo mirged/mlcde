@@ -33,7 +33,11 @@ de.config {
   },
   -- Records focus changes and WM actions (window ids only, no titles) to
   -- ~/.local/share/mlcde/telemetry.csv; compare the modes with `mlcde telemetry-report`.
-  telemetry = true,
+  -- Off unless you turn it on; the bar says so when recording starts.
+  telemetry = false,
+  -- Lock the screen after 10 idle minutes (with the first installed locker:
+  -- xsecurelock, i3lock, slock...), turn it off after 15. 0 = never.
+  idle = { lock_after = 600, dpms_after = 900 },
   modkey = "Mod4",                -- "Mod4" (Super) or "Mod1" (Alt)
   workspaces = { "1", "2", "3", "4", "5", "6", "7", "8", "9" },
   default_layout = "tile",        -- tile bstack monocle grid centered float dwindle columns
@@ -46,9 +50,14 @@ de.config {
   smart_gaps = false,
   focus_follows_mouse = true,
   click_to_focus = true,
+  focus_stealing = "urgent",      -- apps asking for focus: "allow" | "urgent" (mark it) | "deny"
   font = { "sans", "monospace" }, -- fontconfig names or file paths; later ones are fallbacks
   font_size = 14,                 -- pixels
-  background = "#1e1e2e",
+  background = "#1e1e2e",          -- desktop colour; false: leave the root window alone (feh & co.)
+  -- wallpaper = { path = "~/Pictures/wall.jpg", mode = "fill" },  -- PNG/JPEG; fill|fit|stretch|center|tile
+  notifications = {                -- built-in notification daemon (off if dunst & co. already run)
+    enabled = true, timeout = 5, width = 360, position = "top_right", max_visible = 5,
+  },
   colors = {
     border_normal = "#45475a", border_focus = "#89b4fa", border_urgent = "#f38ba8",
     bar_bg = "#181825", bar_fg = "#cdd6f4", dim_fg = "#6c7086",
@@ -63,7 +72,9 @@ de.config {
     padding = 8,
     left = tectonic and { "radar" } or { "workspaces", "layout" },  -- radar: camera + where windows are
     center = { "title" },
-    right = { "status", "volume", "cpu", "mem", "battery", "clock" },
+    right = { "status", "tray", "volume", "cpu", "mem", "battery", "clock" },  -- tray: app icons
+    tray_monitor = 1,             -- which monitor's bar shows the tray
+    tray_icon_size = 0,           -- 0 = bar height - 4
     separator = "",
     hide_empty_workspaces = false,
   },
@@ -83,13 +94,15 @@ de.bar.widget(de.widgets.volume())
 local key = de.key
 
 key("Mod+Return",        function() de.spawn(terminal) end, "terminal")
-key("Mod+p",             function() de.launcher() end, "run launcher")
+key("Mod+p",             function() de.launcher { terminal = terminal } end, "run launcher")
 key("Mod+Tab",           function() de.window_switcher() end, "window switcher")
 key("Mod+slash",         function() de.keys_help() end, "list key bindings")
 key("Mod+Shift+q",       function() local c = de.focused(); if c then c:close() end end, "close window")
 key("Mod+Shift+space",   function() local c = de.focused(); if c then c:toggle_floating() end end, "toggle floating")
 key("Mod+f",             function() local c = de.focused(); if c then c:toggle_fullscreen() end end, "toggle fullscreen")
 key("Mod+Shift+b",       function() de.bar.toggle() end, "toggle bar")
+key("Mod+Shift+n",       function() de.notifications.menu() end, "notification history")
+key("Mod+Ctrl+n",        function() de.notifications.dismiss() end, "dismiss notifications")
 -- Settings: sound, mouse & touchpad, monitors, keyboard, appearance, power
 -- (saved to ~/.config/mlcde/settings.lua, applied at every login).
 key("Mod+Shift+s",       function() de.settings.open() end, "settings")
@@ -171,6 +184,7 @@ else
   end
 end
 
+key("Mod+Shift+x",       function() de.lock() end, "lock the screen")
 key("Mod+Shift+r",       function() de.restart() end, "reload config (restart in place)")
 key("Mod+Shift+e",       function()
   de.choose("session", {
@@ -178,8 +192,8 @@ key("Mod+Shift+e",       function()
     ["settings"] = function() de.settings.open() end,
     ["switch mode (now " .. de.mode() .. ")"] = de.toggle_mode,
     ["quit mlcde"] = de.quit,
-    ["lock"] = "loginctl lock-session",
-    ["suspend"] = "systemctl suspend",
+    ["lock"] = de.lock,
+    ["suspend"] = de.suspend,             -- locks first
     ["reboot"] = "systemctl reboot",
     ["power off"] = "systemctl poweroff",
   })

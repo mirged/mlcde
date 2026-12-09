@@ -1,7 +1,7 @@
 # mlcde
 
 A light desktop environment for X11 that you configure and script in Lua. It is
-written in Rust and is a single ~2.3 MB binary that uses about 7 MB of RAM.
+written in Rust and is a single ~4 MB binary that uses about 7 MB of RAM.
 
 It includes:
 
@@ -19,6 +19,12 @@ It includes:
   `layout`, `title`, `status`, and the tectonic `radar`:
   `cam (1240, -320) · 3 here / 6 away ↖1 →3 ↓2`) or written in Lua, and can have timers, colors
   and click handlers.
+- **A system tray** (the `tray` widget) for nm-applet, Nextcloud, Steam,
+  Discord and other apps that dock an icon (XEmbed). It shows on one
+  monitor's bar (`bar.tray_monitor`). If another tray such as stalonetray is
+  already running, mlcde leaves it alone; leave `tray` out of the bar to not
+  start one. Apps that only speak StatusNotifierItem (D-Bus) need a bridge
+  such as `snixembed` for now.
 - **A zoom-out view** (Mod+o, Mod+scroll, pinch): the whole desktop at a
   glance with live window thumbnails, where you can drag windows around
   (neighbours make room), resize, multi-select, send windows to districts,
@@ -31,8 +37,17 @@ It includes:
   `settings.lua`, re-applied at login and when you plug a monitor or device
   in, and scriptable through `de.output`, `de.input`, `de.audio`,
   `de.keyboard` and `de.power`. See [Settings](#settings).
+- **Notifications**: a built-in `org.freedesktop.Notifications` daemon
+  (popups in a corner, history on Mod+Shift+n, a Lua hook to filter or route
+  them). It steps aside if dunst or another daemon is already running, and
+  speaks D-Bus itself, without a D-Bus library.
 - **A dmenu-style menu** for the app launcher, window switcher, key-binding
-  help, session menu, or any list you build in Lua.
+  help, session menu, or any list you build in Lua. The launcher (Mod+p)
+  lists installed applications by name (`.desktop` files, honouring
+  `NoDisplay`, `Hidden`, `TryExec`, `OnlyShowIn` and your language), then
+  the other commands on `$PATH`, with the ones you use most first (counted in
+  `~/.local/state/mlcde/launcher-usage`). Both lists are cached and rescanned
+  only when their directories change.
 - **Multi-monitor support** through RandR, xmonad-style (each monitor shows
   one workspace).
 - **EWMH/ICCCM support,** so `wmctrl`, `xdotool`, fullscreen requests,
@@ -46,14 +61,27 @@ It includes:
 ## Build and install
 
 ```sh
-cargo build --release
-sudo install -Dm755 target/release/mlcde /usr/local/bin/mlcde
-sudo install -Dm644 mlcde.desktop /usr/share/xsessions/mlcde.desktop   # for display managers
+make                      # cargo build --release
+sudo make install         # /usr/local: binary, man page, docs, xsession entry
+sudo make uninstall
 ```
+
+`PREFIX` and `DESTDIR` work as usual (`make install DESTDIR=/tmp/pkg
+PREFIX=/usr`). The session entry always goes to `/usr/share/xsessions`, where
+display managers look (`XSESSIONS=` to change it). On Debian and Ubuntu,
+`cargo install cargo-deb && make deb` builds `target/debian/mlcde_*.deb`;
+tagged releases on GitHub come with the binary and the .deb attached.
 
 You can also start it from `~/.xinitrc` with `exec mlcde`. Lua 5.4 is vendored
 (built in), so it has no runtime dependencies besides X11 and `fc-match` (used
 for font lookup).
+
+Text is shaped with rustybuzz (ligatures, kerning, combining marks, Arabic
+and Indic scripts, emoji sequences), reordered for right-to-left scripts, and
+drawn with fallback fonts found through fontconfig, including colour emoji
+(e.g. Noto Color Emoji, loaded only once an emoji shows up). Shaping adds
+about 0.8 MB; `cargo build --release --no-default-features` leaves it out
+(3.3 MB) and draws glyph by glyph.
 
 ## Configuration
 
@@ -71,6 +99,21 @@ de.load_defaults()
 de.config { gap = 10, bar = { position = "bottom" } }
 de.key("Mod+e", function() de.spawn("thunar") end, "file manager")
 ```
+
+### Wallpaper
+
+```lua
+de.config { background = "#1e1e2e" }                                  -- a colour
+de.config { wallpaper = { path = "~/Pictures/wall.jpg", mode = "fill" } }  -- PNG or JPEG
+```
+
+Modes: `fill` (cover each monitor, cropping), `fit` (letterboxed in the
+`background` colour, or `wallpaper.color`), `stretch`, `center` and `tile`.
+The image is drawn per monitor on a worker thread, put in a root pixmap and
+advertised in `_XROOTPMAP_ID`/`ESETROOT_PMAP_ID` for picom and
+pseudo-transparent terminals. It is redrawn only when the file, the config or
+the monitor layout changes; the decoded image isn't kept in memory. Set
+`background = false` and no wallpaper to keep one set by `feh`/`xwallpaper`.
 
 If your config has an error, the error is shown in the bar and the default
 config is loaded instead, so you never lose your key bindings. Reload with
@@ -163,8 +206,11 @@ de.config {
   all of it.
 - **Switching modes** (Mod+Shift+e → switch mode) restarts in place. Going
   tectonic, workspace n becomes district n (bookmark n, one screen-width
-  apart going east) and the windows on screen stay put. Going classic, all
-  windows land in workspace 1.
+  apart going east) and the windows on screen stay put. Going classic, each
+  window goes to the workspace of the district it is in (the one whose
+  screen it overlaps most, or the nearest within half a screen; bookmarks
+  1-9 are workspaces 1-9), others to workspace 1, and the monitor shows the
+  district you were at. So a round trip keeps your arrangement.
 
 ## Zoom view
 
@@ -210,21 +256,32 @@ de.config { compositor = { backend = "gl", vsync = true, unredirect_fullscreen =
 It redirects all windows, draws them through GLX with
 `GLX_EXT_texture_from_pixmap` (no copies), repaints only when XDamage reports
 a change, and VSyncs its frames. A window covering the whole screen in
-fullscreen (a game, a video) suspends compositing until it leaves. If anything
+fullscreen (a game, a video) suspends compositing until it leaves, and so
+does a fullscreen or focused window that asks for it with
+`_NET_WM_BYPASS_COMPOSITOR = 1` (SDL, Wine/Proton and mpv set it). A window
+that sets it to 2 keeps being composited even fullscreen. If anything
 is missing (no GLX, no texture_from_pixmap, another compositor such as picom
 running) mlcde says so in the bar and carries on without one.
-`de.compositor.info()` returns `{ active, suspended, renderer, frames, error }`.
+`de.compositor.info()` returns `{ active, suspended, renderer, frames, error }`. It can also be switched on, with its VSync and
+fullscreen options, in `mlcde settings appearance`. The wallpaper (or any
+`_XROOTPMAP_ID` another tool sets) is drawn under the windows.
 
-The compositor runs on its own thread with its own X connections, so a
-VSync'd frame (which can block for a whole refresh, notably on NVIDIA) never
-delays input or window management. If that thread dies, the X server
-un-redirects the windows by itself. It renders on whatever GPU the X server
-runs on.
+The compositor runs in a process of its own (`mlcde-comp` in `ps`, a
+child of the WM), with its own X connections. A VSync'd frame (which can block
+for a whole refresh, notably on NVIDIA) never delays input or window
+management, and a crash in the GPU driver only stops compositing: the X
+server un-redirects the windows by itself, mlcde reports the crash (the
+child's backtrace goes to `~/.local/state/mlcde/compositor-crash.log`) and
+starts it again after 1, 2, 4, 8 s. After five crashes in ten minutes it
+stays off until you turn it off and on again. GL setup happens in the child
+too, so turning the compositor on never stalls the WM. It renders on whatever
+GPU the X server runs on.
 
-Cost: about 200 KB of binary. Memory depends on the GL driver, not on mlcde:
-expect 25–50 MB extra (proportional set size; Mesa and NVIDIA load their
-whole driver into the process), much of it library pages shared with every
-other GL program.
+Cost: about 200 KB of binary. Memory depends on the GL driver, not on mlcde,
+and is all in the child process, so `ps` or `smem` show it separately:
+expect 25–50 MB (proportional set size; Mesa and NVIDIA load their whole
+driver into the process), much of it library pages shared with every other
+GL program.
 
 **Hybrid (Intel + NVIDIA) laptops.** By default X runs on the Intel GPU. If
 your monitor hangs off the NVIDIA card (often the HDMI port), every frame is
@@ -255,6 +312,22 @@ which is better for battery life.
 Visual effects (rounded corners, blur, shadows, fades) are planned for a
 separate `--features kast` build (issue #27).
 
+## Game mode
+
+While the focused window is fullscreen on its monitor, or asks for it with
+`_NET_WM_BYPASS_COMPOSITOR = 1`, mlcde does less: the compositor is
+suspended (unless the game asked to stay composited), the bar on the game's
+monitor isn't redrawn, the other bars' widgets update four times less often,
+and telemetry is kept in memory and written when the game loses focus.
+
+```lua
+de.gamemode(true)      -- force it on (false: off; "auto": back to the rules above)
+local on, game = de.gamemode()
+de.on("gamemode", function(on, client)
+  de.spawn(on and "gamemoded -r" or "true")   -- or change the CPU governor, …
+end)
+```
+
 ## Screenshots
 
 Print freezes the screen and dims it: drag a rectangle, or click a window to
@@ -264,21 +337,35 @@ Esc or right click cancels. The image is saved as a PNG to
 (mlcde itself owns the clipboard, so no helper has to keep running).
 
 Freezing and dimming happen inside the X server, so the picker opens at once
-even while a game keeps the GPU busy. Only the chosen area is read back, and the
+even while a game keeps the GPU busy. The picker doesn't take the keyboard:
+the focused window (say a fullscreen game that minimises when it loses focus)
+keeps it, and only Esc, Enter and space are intercepted. If a game holds the
+mouse, the picker still works from the keyboard (Enter takes the window
+under the pointer, or the monitor). Only the chosen area is read back, and the
 PNG is encoded and written on a background thread: `de.screenshot` returns the
 path straight away, and the `screenshot` hook fires once the file exists
-(`mlcde screenshot` waits for it before printing the path).
+(`mlcde screenshot` waits for it before printing the path). Pixels are read
+through MIT-SHM when the server has it.
+
+A window (window mode, or a click on a window in the picker) is captured from
+its own contents: nothing that overlaps it, and also the part that hangs off
+the screen. The same goes for an area covered by a fullscreen window, so a
+game that flips pages is read from a complete frame rather than the front
+buffer, which without a compositor can be black, stale or torn. Without the
+compositor this briefly redirects the window and waits (up to 0.6 s) for it
+to repaint; with it the capture is immediate.
 
 ```sh
 mlcde screenshot                    # pick a region or window
 mlcde screenshot screen -o ~/a.png  # also: window, monitor; --no-save, --no-clipboard
+mlcde screenshot window -d 3        # in 3 seconds, counting down in the bar
 ```
 
 ```lua
 de.config { screenshot = { dir = "~/Pictures/Screenshots", save = true, clipboard = true } }
 de.screenshot()                     -- region; or "screen" | "monitor" | "window"
 de.screenshot{ mode = "window", file = "/tmp/w.png", clipboard = false }  -- returns the path
-de.after(3, function() de.screenshot("screen") end)                       -- with a delay
+de.screenshot{ mode = "screen", delay = 3 }                                -- countdown, then capture
 de.on("screenshot", function(path, w, h) de.spawn(("notify-send Screenshot %q"):format(path)) end)
 ```
 
@@ -304,7 +391,12 @@ whatever it can do, your init.lua can do too.
 - **Appearance**: font, colors, borders, gaps, bar, tectonic and zoom options,
   applied live.
 - **Power & screen**: blank and turn off the screen after a while, and lock
-  after a while (mlcde watches idle time and runs the lock command).
+  after a while (mlcde watches idle time and runs the lock command; empty
+  means the first installed locker: xsecurelock, i3lock, slock, xlock, or a
+  running light-locker/xscreensaver). The same from init.lua:
+  `de.config{ idle = { lock_after = 600, dpms_after = 900, locker = "i3lock -n" } }`.
+  `Mod+Shift+x` and the session menu's lock use `de.lock()`; if no locker is
+  installed it asks logind and warns that nothing may listen. Suspend locks first.
 
 Changes are applied at once and written to `~/.config/mlcde/settings.lua`
 (machine-managed; your `init.lua` is never touched). mlcde applies that file
@@ -318,6 +410,10 @@ off so no window is left on a screen nobody sees. Set
 de.output.list()   -- { name, connected, enabled, primary, x, y, w, h, rate, rotation, modes = {...} }
 de.output.set{ name = "DP-1", mode = "2560x1440", rate = 240, x = 1920, y = 0, primary = true }
 de.output.apply{ { name = "eDP-1", enabled = false }, { name = "DP-1", enabled = true } }
+-- In init.lua: applied at startup and whenever that monitor is plugged in.
+de.config{ outputs = { ["HDMI-1-0"] = { mode = "auto", rate = 240, right_of = "eDP-1" } } }
+--   mode = "auto" | "WxH", rate, right_of | left_of | above | below | x, y, rotation, primary, enabled
+de.on("output", function(name, state) end)   -- state: "connected" | "disconnected"
 de.input.list()    -- { id, name, type = "pointer"|"touchpad"|"keyboard", settings = { speed, tap, ... } }
 de.input.set{ device = "Logitech USB Optical Mouse", speed = 0.3, accel_profile = "flat", natural_scroll = true }
 de.audio.sinks() sources() apps() default(kind) set_default(kind, name)
@@ -334,8 +430,10 @@ de.widgets.volume()  de.quick_settings()  de.get_config()
 
 ### Telemetry
 
-With `telemetry = true` (the default config sets it), mlcde appends events to
-`~/.local/share/mlcde/telemetry.csv` (`telemetry_file` overrides). It records
+Telemetry is off by default. With `telemetry = true`, mlcde appends events to
+`~/.local/share/mlcde/telemetry.csv` (`telemetry_file` overrides) and says so
+in the bar when recording starts. Past 10 MB the file moves to
+`telemetry.csv.1`; if writing fails, recording stops with an error in the bar. It records
 window ids and action names only, never titles or classes. It logs focus
 changes with dwell time, "WM tax" (pans, jumps, moves, resizes, swaps,
 workspace switches, layout changes, manual settles), thrash (3 focus changes
@@ -348,6 +446,9 @@ mlcde telemetry-report        # thrash/hr, tax/hr, rescue rate, median dwell, pa
 
 ## Lua API
 
+The full reference, with every option, argument and examples, is
+[doc/api.md](doc/api.md); `man mlcde` covers the command line. In short:
+
 Workspaces, monitors and districts are numbered from 1.
 
 ```lua
@@ -356,18 +457,23 @@ de.key("Mod+Shift+x", fn, "desc")    de.unkey(spec)    de.keys()
 de.button("Mod+1", "move"|"resize"|fn(client), {root=bool})
 de.on(event, fn)   -- startup manage unmanage focus workspace layout title urgent bar_click monitors
                    -- camera_move(x, y) geometry_change(client) zoom(scale) output(name, state)
-                   -- input_device(name, id, kind)
+                   -- input_device(name, id, kind) idle(state)
 de.timer(secs, fn, repeat)  de.every(secs, fn)  de.after(secs, fn)  de.cancel(id)
+de.lock()  de.suspend()   -- lock with the first installed locker (idle = { locker = ... } overrides)
+de.emit(event, ...)     -- run an event's hooks; event "idle" gets "idle" | "active" | "lock"
+de.spawn_read(cmd, fn(stdout, status), {timeout=secs})   -- runs in the background, never blocks
 de.spawn(cmd)  de.spawn_once(cmd)  de.quit()  de.restart()  de.notify(msg)  de.log(...)
 
 de.focused()  de.clients([ws])  de.client(id)
 de.focus("next"|"prev"|client)  de.swap("next"|"prev")  de.zoom()   -- classic: swap with master
 -- client fields: id class instance title workspace floating fullscreen urgent focused visible geometry
 --                pinned on_screen world_geometry (tectonic: world x,y of the outer corner, client w,h)
+--                pid responding (answers _NET_WM_PING) sticky hidden states ({"fullscreen", "above", ...})
 -- client methods: close kill focus move_to(ws) set_floating toggle_floating set_fullscreen
 --                 toggle_fullscreen set_geometry{x,y,w,h} center raise zoom set_border_color
 --                 tectonic: set_world_geometry({x,y,w,h}, {settle=true}) nudge(dx,dy) resize_by(dw,dh)
 --                           set_pinned(b) toggle_pinned() reveal()
+--                 set_sticky(b)   (classic: follows its monitor's workspace; tectonic: pinned)
 
 de.workspace.view(n) current() count() name(n) rename(n,s) previous() next() prev()
              move_focused(n) take_focused(n)
@@ -389,15 +495,41 @@ de.bar.widget{ name=, text=, update=fn, interval=secs, on_click=fn(button) }
 de.bar.set(name, value)  de.bar.update(name)  de.bar.toggle()
    -- a value is a "string", {text=, fg=, bg=}, or a list of those
 de.menu{ prompt=, items={...}, on_select=fn(text, index), on_cancel=fn, allow_custom=bool }
-de.launcher()  de.window_switcher()  de.keys_help()  de.choose(prompt, {label = fn|cmd})
+de.launcher{terminal=, commands=false}  de.window_switcher()  de.keys_help()  de.choose(prompt, {label = fn|cmd})
 de.rule{ match={class=, instance=, title=}, workspace=, floating=, fullscreen=, center=, geometry=, follow=, callback= }
 de.widgets.clock(fmt) cpu() mem() battery(name) volume() command(name, cmd, interval)
-de.util.read(cmd) run(cmd) read_file(path) executables() trim(s) shell_quote(s) serialize(v) idle_ms() exe()
+           async(name, cmd, interval, format(out, status))   -- command/volume run in the background
+de.util.read(cmd) run(cmd)   -- these two block the WM while cmd runs: prefer de.spawn_read read_file(path) executables() apps() usage() count_use(key) trim(s) shell_quote(s) serialize(v) idle_ms() exe()
 -- sound, monitors, input devices, keyboard, power, settings: see Settings
 ```
 
 `require` also searches the config directory, so you can split your config
 into modules.
+
+Lua runs on the WM's main loop. A single call into Lua (a hook, timer, key
+binding, widget update or `mlcde msg`) that runs longer than `lua_timeout`
+seconds (default 2; loading the config gets 10x that) is stopped with an error
+in the bar, so a runaway loop can't freeze the session. `de.config{
+lua_timeout = 0 }` turns the limit off.
+
+### Editor support
+
+`mlcde lua-stubs` prints [LuaLS](https://luals.github.io/) type annotations
+for the whole `de` API (functions, client fields and methods, every
+`de.config` option). Put them next to your config for completion and type
+checks:
+
+```sh
+mlcde lua-stubs > ~/.config/mlcde/de.meta.lua
+```
+
+and add `~/.config/mlcde/.luarc.json`:
+
+```json
+{ "runtime.version": "Lua 5.4", "workspace.library": ["de.meta.lua"] }
+```
+
+Regenerate the file after upgrading mlcde. The source is `lua/types/de.lua`.
 
 ### Scripting from outside
 
@@ -416,7 +548,21 @@ timestamps, levels and a subsystem per line (`wm`, `x11`, `lua`, `compositor`,
 (three are kept, and big files rotate). Only warnings and errors go to stderr,
 which gdm puts in the journal.
 
-If mlcde crashes (a panic, or a signal such as SIGSEGV inside a GPU driver),
+A bug that panics while handling an event, timer, Lua call or `mlcde msg`
+doesn't end the session: the step is abandoned, the bar shows "internal
+error", and the panic with its backtrace goes to the log (`de.debug.panic()`
+tests this).
+
+**Responsiveness.** `mlcde stats` shows how long the WM's main-loop turns
+take (working, not waiting) and, for the slow ones, which step was slowest:
+a Lua hook or timer (with its file and line), a bar widget, an X event, IPC,
+drawing. Per minute it keeps the worst turn for the last hour, so "it was
+laggy while the game ran" can be checked afterwards: a slow step in mlcde
+shows up by name; slow turns with nothing slow inside point at the X server
+or GPU. Turns over 50 ms are also logged, and over 100 ms recorded in
+telemetry (if on) as `stall`. From Lua: `de.debug.stats()`.
+
+If mlcde crashes (a panic outside the main loop, or a signal such as SIGSEGV inside a GPU driver),
 the crash, the thread it happened on and the last 2000 log lines (debug level)
 are written to `~/.local/state/mlcde/crash.log`, and the next session tells you
 in the bar. For a full backtrace, install `systemd-coredump` and run
@@ -475,11 +621,28 @@ Wayland session: mlcde drops `WAYLAND_DISPLAY` and sets `XDG_SESSION_TYPE=x11`
 for everything it starts. (`gnome-terminal` can still open on the host,
 because it asks an already-running server on the session bus to make the window.)
 
+## Development
+
+```sh
+cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
+```
+
+Integration tests (`tests/xvfb.rs`) start their own Xvfb and run mlcde in a
+private HOME: windows opening and closing, menus, a mode-switch round trip,
+restart in place, monitors coming and going. They need Xvfb:
+
+```sh
+cargo test --features xtest --test xvfb
+```
+
+CI (`.github/workflows/ci.yml`) runs all of this on every push and pull request,
+plus clippy without default features and a release build whose size goes in
+the job summary.
+
 ## Not yet implemented
 
-There's no system tray (use `stalonetray` or polybar as a dock), no
-compositor (run `picom`), no wallpaper images (use `feh`/`xwallpaper`), and no
-Wayland support.
+There's no StatusNotifierItem host (run `snixembed` for apps that only do
+SNI) and no Wayland support.
 
 ## License
 

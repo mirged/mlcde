@@ -46,6 +46,7 @@ fn args_to_lua(lua: &Lua, core: &Shared, args: Vec<Arg>) -> mlua::Result<MultiVa
             Arg::Int(i) => Value::Integer(i),
             Arg::Num(n) => Value::Number(n),
             Arg::Str(s) => Value::String(lua.create_string(&s)?),
+            Arg::Bool(b) => Value::Boolean(b),
             Arg::Nil => Value::Nil,
         });
     }
@@ -60,7 +61,61 @@ fn report(core: &Shared, what: &str, e: mlua::Error) {
     core.borrow_mut().report_error(format!("{what}: {short}"));
 }
 
+/// Runs one step of the main loop; a panic in it is logged, shown in the bar
+/// and survived instead of ending the X session (issue #5). Unwinding
+/// releases the `RefCell` borrows the step held.
+fn guarded<R>(core: &Shared, what: &str, f: impl FnOnce() -> R) -> Option<R> {
+    guarded_as(core, what, || what.to_string(), f)
+}
+
+/// [`guarded`], timed for the latency probe (#42) under `label` (built only
+/// when this is the slowest step of the turn).
+fn guarded_as<R>(core: &Shared, what: &str, label: impl FnOnce() -> String, f: impl FnOnce() -> R) -> Option<R> {
+    let t = std::time::Instant::now();
+    let r = guarded_inner(core, what, f);
+    crate::latency::step(t.elapsed(), label);
+    r
+}
+
+/// What an X event is, for the latency probe.
+fn event_name(ev: &Event) -> &'static str {
+    match ev {
+        Event::ButtonPress(_) => "X ButtonPress",
+        Event::ButtonRelease(_) => "X ButtonRelease",
+        Event::KeyPress(_) => "X KeyPress",
+        Event::KeyRelease(_) => "X KeyRelease",
+        Event::MotionNotify(_) => "X MotionNotify",
+        Event::EnterNotify(_) => "X EnterNotify",
+        Event::MapRequest(_) => "X MapRequest",
+        Event::ConfigureRequest(_) => "X ConfigureRequest",
+        Event::ConfigureNotify(_) => "X ConfigureNotify",
+        Event::UnmapNotify(_) => "X UnmapNotify",
+        Event::DestroyNotify(_) => "X DestroyNotify",
+        Event::PropertyNotify(_) => "X PropertyNotify",
+        Event::ClientMessage(_) => "X ClientMessage",
+        Event::Expose(_) => "X Expose",
+        Event::FocusIn(_) => "X FocusIn",
+        Event::SelectionRequest(_) => "X SelectionRequest",
+        Event::RandrScreenChangeNotify(_) | Event::RandrNotify(_) => "X RandR",
+        Event::DamageNotify(_) => "X DamageNotify",
+        _ => "X event",
+    }
+}
+
+fn guarded_inner<R>(core: &Shared, what: &str, f: impl FnOnce() -> R) -> Option<R> {
+    match crate::log::catch(f) {
+        Ok(r) => Some(r),
+        Err(msg) => {
+            if let Ok(mut c) = core.try_borrow_mut() {
+                c.report_error(format!("internal error in {what}: {msg} (details in the log)"));
+            }
+            None
+        }
+    }
+}
+
 fn run_signal(lua: &Lua, core: &Shared, sig: Signal) {
+    let _watchdog = crate::watchdog::guard();
     match sig {
         Signal::Hook(name, args) => {
             let fns: Vec<Function> = core.borrow().hooks.get(name).cloned().unwrap_or_default();
@@ -180,6 +235,7 @@ fn call_lua_layout(lua: &Lua, core: &Shared, f: &Function, job: &Job, area: Rect
         clients.push(lua_api::client_value(lua, core, w)?)?;
     }
     ctx.set("clients", clients)?;
+    let _watchdog = crate::watchdog::guard();
     let out: Table = f.call(ctx)?;
     out.sequence_values::<Value>().map(|v| v.and_then(lua_api::parse_rect)).collect()
 }
@@ -192,35 +248,62 @@ fn settle(lua: &Lua, core: &Shared) -> bool {
         loop {
             let sig = core.borrow_mut().signals.pop_front();
             match sig {
-                Some(s) => run_signal(lua, core, s),
+                Some(s) => {
+                    let label = || match &s {
+                        Signal::Hook(name, _) => format!("hook {name}"),
+                        Signal::Call(f, _) => {
+                            let i = f.info();
+                            match (i.source, i.line_defined) {
+                                (Some(src), Some(l)) => format!("Lua function at {src}:{l}"),
+                                _ => "a Lua callback".into(),
+                            }
+                        }
+                        Signal::WidgetUpdate(n) => format!("widget {n}"),
+                        #[allow(unreachable_patterns)]
+                        _ => "a Lua callback".into(),
+                    };
+                    let label = label();
+                    guarded_as(core, "a Lua callback", || label, || run_signal(lua, core, s));
+                }
                 None => break,
             }
         }
-        if core.borrow().dirty_grabs {
-            core.borrow_mut().regrab();
-        }
-        if core.borrow().dirty_layout {
-            arrange(lua, core);
-            arranged = true;
-        }
-        core.borrow_mut().map_pending();
+        guarded(core, "layout", || {
+            if core.borrow().dirty_grabs {
+                core.borrow_mut().regrab();
+            }
+            if core.borrow().dirty_layout {
+                arrange(lua, core);
+                arranged = true;
+            }
+            core.borrow_mut().map_pending();
+        });
         let c = core.borrow();
         if c.signals.is_empty() && !c.dirty_layout && !c.dirty_grabs {
             break;
         }
     }
-    let mut c = core.borrow_mut();
-    if c.dirty_bar {
-        c.draw_bars();
-    }
-    if c.dirty_zoom {
-        c.draw_zoom();
-    }
-    let _ = c.conn.flush();
+    guarded(core, "drawing", || {
+        let mut c = core.borrow_mut();
+        if c.dirty_bar {
+            c.draw_bars();
+        }
+        c.notify_update();
+        if c.dirty_wallpaper && c.started {
+            c.dirty_wallpaper = false;
+            c.apply_wallpaper();
+        }
+        if c.dirty_zoom {
+            c.draw_zoom();
+        }
+    });
+    let _ = core.borrow().conn.flush();
     arranged
 }
 
 fn load_config(lua: &Lua, core: &Shared, path: &Path) {
+    // Configs may run slow commands at startup (de.util.read): allow more time.
+    let _watchdog = crate::watchdog::guard_scaled(10);
     load_prelude(lua, core);
     if let Some(dir) = path.parent() {
         let _ = lua
@@ -353,10 +436,11 @@ pub fn run(config: Option<PathBuf>) -> Result<(), String> {
         std::env::set_var("XDG_SESSION_TYPE", "x11");
     }
 
-    let ipc = Ipc::bind().map_err(|e| format!("ipc: {e}"))?;
+    let mut ipc = Ipc::bind().map_err(|e| format!("ipc: {e}"))?;
     unsafe { std::env::set_var("MLCDE_SOCKET", &ipc.path) };
 
     let lua = Lua::new();
+    crate::watchdog::install(&lua).map_err(|e| e.to_string())?;
     lua_api::install(&lua, &core, is_restart).map_err(|e| e.to_string())?;
     let path = config_path(config);
     load_config(&lua, &core, &path);
@@ -364,6 +448,7 @@ pub fn run(config: Option<PathBuf>) -> Result<(), String> {
     core.borrow_mut().start();
     // Machine-managed settings (settings.lua) go on top of init.lua.
     let startup: mlua::Result<()> = (|| {
+        let _watchdog = crate::watchdog::guard_scaled(10);
         let s: Table = lua.globals().get::<Table>("de")?.get("settings")?;
         s.get::<Function>("_startup")?.call(())
     })();
@@ -388,25 +473,49 @@ pub fn run(config: Option<PathBuf>) -> Result<(), String> {
     core.borrow_mut().emit("startup", vec![]);
 
     let mut pending: Vec<Event> = vec![];
+    // A turn runs from poll returning to the end of drawing (#42): what
+    // runs right after poll (IPC, finished screenshots) counts too.
+    let mut turn = std::time::Instant::now();
     loop {
-        let turn = std::time::Instant::now();
         // 1. X events
         loop {
             let ev = if pending.is_empty() { core.borrow().conn.poll_for_event() } else { Ok(Some(pending.remove(0))) };
             match ev {
-                Ok(Some(ev)) => core.borrow_mut().handle_event(ev),
+                Ok(Some(ev)) => {
+                    let name = event_name(&ev);
+                    guarded_as(&core, "event handling", || name.to_string(), || core.borrow_mut().handle_event(ev));
+                }
                 Ok(None) => break,
                 Err(e) => return Err(format!("X connection lost: {e}")),
             }
         }
-        core.borrow_mut().fire_timers();
+        guarded(&core, "timers", || {
+            core.borrow_mut().fire_timers();
+            core.borrow_mut().procs_poll();
+        });
 
         // 2. Lua work, layout, drawing
         let arranged = settle(&lua, &core);
         if !core.borrow().running {
             break;
         }
-        core.borrow_mut().comp_update();
+        guarded(&core, "game mode", || core.borrow_mut().game_update());
+        guarded(&core, "the compositor", || core.borrow_mut().comp_update());
+        let took = turn.elapsed();
+        turn = std::time::Instant::now();
+        if let Some((what, step)) = crate::latency::end_turn(took) {
+            crate::log::warn!(
+                "wm",
+                "slow main-loop turn: {} ms (slowest: {what}, {} ms)",
+                took.as_millis(),
+                step.as_millis()
+            );
+            if took >= crate::latency::STALL
+                && let Ok(mut c) = core.try_borrow_mut()
+            {
+                c.telemetry.stall(took.as_millis() as u64, &what);
+            }
+        }
         if arranged {
             // Drop EnterNotify events caused by our own window moves.
             let c = core.borrow();
@@ -421,29 +530,38 @@ pub fn run(config: Option<PathBuf>) -> Result<(), String> {
             }
         }
 
-        let took = turn.elapsed();
-        if took > Duration::from_millis(50) {
-            crate::log::warn!("wm", "slow main-loop turn: {} ms", took.as_millis());
-        }
-
         // 3. Wait for X, IPC or the next timer
         if let Ok(Some(ev)) = core.borrow().conn.poll_for_event() {
             pending.push(ev);
             continue;
         }
-        let timeout = core.borrow().next_timeout();
+        let timeout = {
+            let t = core.borrow().next_timeout();
+            let ipc_t = ipc.deadline().map(|d| d.saturating_duration_since(std::time::Instant::now()));
+            match (t, ipc_t) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            }
+        };
         let shots_fd = core.borrow().shots.fd();
-        let mut fds = [
-            libc::pollfd { fd: xfd, events: libc::POLLIN, revents: 0 },
-            libc::pollfd { fd: ipc.fd(), events: libc::POLLIN, revents: 0 },
-            libc::pollfd { fd: shots_fd, events: libc::POLLIN, revents: 0 },
-        ];
+        let ipc_fds = ipc.poll_fds();
+        let proc_fds = core.borrow().procs.fds();
+        let n_ipc = ipc_fds.len();
+        let mut fds: Vec<libc::pollfd> = [xfd, shots_fd]
+            .into_iter()
+            .chain(ipc_fds)
+            .chain(proc_fds)
+            .map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 })
+            .collect();
         poll_fds(&mut fds, timeout);
-        if fds[1].revents & libc::POLLIN != 0 {
-            ipc.handle(&lua, &core);
+        turn = std::time::Instant::now();
+        if fds[2..2 + n_ipc].iter().any(|f| f.revents != 0) || ipc.deadline().is_some() {
+            guarded(&core, "IPC", || ipc.handle(&lua, &core));
         }
-        if fds[2].revents & libc::POLLIN != 0 {
-            core.borrow_mut().shots_finish();
+        if fds[1].revents & libc::POLLIN != 0 {
+            guarded(&core, "screenshots", || core.borrow_mut().shots_finish());
+            guarded(&core, "wallpaper", || core.borrow_mut().wallpaper_finish());
+            guarded(&core, "notifications", || core.borrow_mut().notify_poll());
         }
     }
 
@@ -480,6 +598,7 @@ pub fn run(config: Option<PathBuf>) -> Result<(), String> {
 }
 
 pub fn eval_lua(lua: &Lua, code: &str) -> String {
+    let _watchdog = crate::watchdog::guard();
     // REPL-like: try as an expression first, then as statements.
     let chunk = lua.load(format!("return {code}")).set_name("=ipc");
     let res = match chunk.into_function() {

@@ -13,10 +13,33 @@ use crate::config::parse_color;
 use crate::keys;
 use crate::layout::Rect;
 use crate::wm::{
-    ButtonAction, ButtonBinding, Core, KeyBinding, LayoutDef, LayoutKind, Segment, Signal, TimerAction, Widget,
+    Arg, ButtonAction, ButtonBinding, Core, KeyBinding, LayoutDef, LayoutKind, Segment, Signal, TimerAction, Widget,
 };
 
 pub type Shared = Rc<RefCell<Core>>;
+
+/// The events `de.on` accepts (and `de.emit` can raise).
+const EVENTS: &[&str] = &[
+    "startup",
+    "manage",
+    "unmanage",
+    "focus",
+    "workspace",
+    "layout",
+    "title",
+    "urgent",
+    "bar_click",
+    "monitors",
+    "camera_move",
+    "geometry_change",
+    "zoom",
+    "output",
+    "input_device",
+    "idle",
+    "notification",
+    "screenshot",
+    "gamemode",
+];
 
 fn rt(msg: impl Into<String>) -> mlua::Error {
     mlua::Error::runtime(msg.into())
@@ -79,6 +102,25 @@ impl UserData for LuaClient {
             None => Ok(Value::Nil),
         });
         fields.add_field_method_get("pinned", |_, this| Ok(this.read(|_, c| c.pinned)));
+        fields.add_field_method_get("pid", |_, this| Ok(this.read(|_, c| c.pid).flatten()));
+        fields.add_field_method_get("bypass_compositor", |_, this| Ok(this.read(|_, c| c.bypass)));
+        fields.add_field_method_get("responding", |_, this| Ok(this.read(|core, c| core.responding(c.win))));
+        fields.add_field_method_get("sticky", |_, this| Ok(this.read(|core, c| core.is_sticky(c.win))));
+        fields.add_field_method_get("hidden", |_, this| Ok(this.read(|_, c| c.hidden)));
+        // _NET_WM_STATE atom names without the prefix, e.g. { "fullscreen", "above" }
+        fields.add_field_method_get("states", |_, this| {
+            Ok(this.read(|core, c| {
+                c.net_state
+                    .iter()
+                    .filter_map(|&a| {
+                        use x11rb::protocol::xproto::ConnectionExt;
+                        let r = core.conn.get_atom_name(a).ok()?.reply().ok()?;
+                        let n = String::from_utf8_lossy(&r.name).to_string();
+                        n.strip_prefix("_NET_WM_STATE_").map(|s| s.to_lowercase())
+                    })
+                    .collect::<Vec<_>>()
+            }))
+        });
         fields.add_field_method_get("on_screen", |_, this| Ok(this.read(|core, c| core.on_screen(c.win))));
         // World position of the outer corner, and the client (inner) size, like `geometry`.
         fields.add_field_method_get("world_geometry", |lua, this| {
@@ -152,6 +194,7 @@ impl UserData for LuaClient {
             })
         });
         methods.add_method("set_pinned", |_, this, b: bool| this.write(|c, w| c.set_pinned(w, b)));
+        methods.add_method("set_sticky", |_, this, b: bool| this.write(|c, w| c.set_sticky(w, b)));
         methods.add_method("toggle_pinned", |_, this, ()| {
             this.write(|c, w| {
                 let p = c.clients[&w].pinned;
@@ -193,7 +236,7 @@ impl UserData for LuaClient {
                     c.set_world_rect(w, r, true);
                     return;
                 }
-                let cl = c.clients.get_mut(&w).unwrap();
+                let Some(cl) = c.clients.get_mut(&w) else { return };
                 cl.floating = true;
                 let g = &mut cl.float_geom;
                 g.x = x.unwrap_or(g.x);
@@ -215,7 +258,8 @@ impl UserData for LuaClient {
                 }
                 let mi = c.monitor_for_rect(&c.clients[&w].float_geom);
                 let a = c.work_area(mi);
-                let g = &mut c.clients.get_mut(&w).unwrap().float_geom;
+                let Some(cl) = c.clients.get_mut(&w) else { return };
+                let g = &mut cl.float_geom;
                 g.x = a.x + (a.w - g.w) / 2;
                 g.y = a.y + (a.h - g.h) / 2;
                 c.dirty_layout = true;
@@ -358,24 +402,6 @@ pub fn spawn(cmd: &str) -> std::io::Result<()> {
         });
     }
     c.status().map(|_| ())
-}
-
-pub fn executables() -> Vec<String> {
-    use std::os::unix::fs::PermissionsExt;
-    let mut out = std::collections::BTreeSet::new();
-    for dir in std::env::var("PATH").unwrap_or_default().split(':') {
-        let Ok(rd) = std::fs::read_dir(dir) else { continue };
-        for e in rd.flatten() {
-            let Ok(md) = e.metadata() else { continue };
-            if md.is_file()
-                && md.permissions().mode() & 0o111 != 0
-                && let Some(n) = e.file_name().to_str()
-            {
-                out.insert(n.to_string());
-            }
-        }
-    }
-    out.into_iter().collect()
 }
 
 // ----------------------------------------------------------------------
@@ -597,7 +623,7 @@ fn output_table(lua: &Lua, o: &crate::outputs::OutputState) -> mlua::Result<Tabl
     Ok(t)
 }
 
-fn parse_want(t: &Table) -> mlua::Result<crate::outputs::Want> {
+pub fn parse_want(t: &Table) -> mlua::Result<crate::outputs::Want> {
     let name: String = t.get("name").map_err(|_| rt("output: 'name' is required"))?;
     let mut size: Option<(u32, u32)> = match (t.get::<Option<u32>>("w")?, t.get::<Option<u32>>("h")?) {
         (Some(w), Some(h)) => Some((w, h)),
@@ -635,6 +661,50 @@ fn parse_want(t: &Table) -> mlua::Result<crate::outputs::Want> {
 
 /// `de.output` (RandR), `de.input` (XInput2), `de.get_config`.
 fn install_system(lua: &Lua, core: &Shared, de: &Table) -> mlua::Result<()> {
+    // Notifications (#24). de.on("notification", fn(app, summary, body, urgency, id))
+    // runs before a popup is shown; de.notifications.dismiss(id) there suppresses it.
+    let nt = lua.create_table()?;
+    nt.set(
+        "dismiss",
+        func(lua, core, |_, c, id: Option<u32>| {
+            c.notify_dismiss(id);
+            Ok(())
+        })?,
+    )?;
+    let note_table = |lua: &Lua, n: &crate::notify::Note| -> mlua::Result<Table> {
+        let t = lua.create_table()?;
+        t.set("id", n.id)?;
+        t.set("app", n.app.as_str())?;
+        t.set("summary", n.summary.as_str())?;
+        t.set("body", n.body.as_str())?;
+        t.set("urgency", ["low", "normal", "critical"][n.urgency as usize])?;
+        let secs = n.at.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        t.set("time", secs)?;
+        Ok(t)
+    };
+    nt.set(
+        "history",
+        func(lua, core, move |lua, c, ()| {
+            let t = lua.create_table()?;
+            for n in &c.notes.history {
+                t.push(note_table(lua, n)?)?;
+            }
+            Ok(t)
+        })?,
+    )?;
+    nt.set(
+        "shown",
+        func(lua, core, move |lua, c, ()| {
+            let t = lua.create_table()?;
+            for p in &c.notes.popups {
+                t.push(note_table(lua, &p.note)?)?;
+            }
+            Ok(t)
+        })?,
+    )?;
+    nt.set("serving", func(lua, core, |_, c, ()| Ok(c.notify_serving()))?)?;
+    de.set("notifications", nt)?;
+
     de.set("get_config", func(lua, core, |lua, c, ()| c.cfg.to_lua(lua))?)?;
 
     let out = lua.create_table()?;
@@ -732,7 +802,7 @@ pub fn install(lua: &Lua, core: &Shared, is_restart: bool) -> mlua::Result<()> {
 
     de.set(
         "config",
-        func(lua, core, |_, c, t: Table| {
+        func(lua, core, |lua, c, t: Table| {
             let ch = c.cfg.apply(&t)?;
             if ch.workspaces {
                 c.sync_workspaces();
@@ -746,16 +816,25 @@ pub fn install(lua: &Lua, core: &Shared, is_restart: bool) -> mlua::Result<()> {
             if c.started && ch.mode {
                 c.switch_mode();
             }
+            if ch.idle {
+                // de.power lives in Lua (lua/settings.lua): run it after this call.
+                let f = lua
+                    .globals()
+                    .get::<Table>("de")
+                    .and_then(|de| de.get::<Table>("power"))
+                    .and_then(|p| p.get::<Function>("_apply_idle"));
+                if let Ok(f) = f {
+                    c.signals.push_back(Signal::Call(f, vec![]));
+                }
+            }
+            if c.started && ch.outputs {
+                c.apply_output_rules(None);
+            }
             if c.started {
                 c.sync_telemetry();
+                c.notify_sync();
                 // live reconfiguration
                 c.update_monitors();
-                if let Some(bg) = c.cfg.background {
-                    use x11rb::protocol::xproto::{ChangeWindowAttributesAux, ConnectionExt};
-                    let _ =
-                        c.conn.change_window_attributes(c.root, &ChangeWindowAttributesAux::new().background_pixel(bg));
-                    let _ = c.conn.clear_area(false, c.root, 0, 0, 0, 0);
-                }
                 let f = c.focused;
                 c.focused = None;
                 c.focus(f);
@@ -830,27 +909,35 @@ pub fn install(lua: &Lua, core: &Shared, is_restart: bool) -> mlua::Result<()> {
     de.set(
         "on",
         func(lua, core, |_, c, (name, f): (String, Function)| {
-            const KNOWN: &[&str] = &[
-                "startup",
-                "manage",
-                "unmanage",
-                "focus",
-                "workspace",
-                "layout",
-                "title",
-                "urgent",
-                "bar_click",
-                "monitors",
-                "camera_move",
-                "geometry_change",
-                "zoom",
-                "output",
-                "input_device",
-            ];
-            if !KNOWN.contains(&name.as_str()) {
-                return Err(rt(format!("unknown event '{name}' (known: {})", KNOWN.join(", "))));
+            if !EVENTS.contains(&name.as_str()) {
+                return Err(rt(format!("unknown event '{name}' (known: {})", EVENTS.join(", "))));
             }
             c.hooks.entry(name).or_default().push(f);
+            Ok(())
+        })?,
+    )?;
+    // de.emit(event, ...): runs the event's hooks (after the current call),
+    // for events raised from Lua such as "idle".
+    de.set(
+        "emit",
+        func(lua, core, |_, c, (name, args): (String, Variadic<Value>)| {
+            let Some(&name) = EVENTS.iter().find(|e| **e == name) else {
+                return Err(rt(format!("de.emit: unknown event '{name}'")));
+            };
+            let args = args
+                .iter()
+                .map(|v| match v {
+                    Value::Nil => Ok(Arg::Nil),
+                    Value::Boolean(b) => Ok(Arg::Bool(*b)),
+                    Value::Integer(i) => Ok(Arg::Int(*i)),
+                    Value::Number(n) => Ok(Arg::Num(*n)),
+                    Value::String(s) => Ok(Arg::Str(s.to_str()?.to_string())),
+                    v => client_arg(v)
+                        .map(Arg::Client)
+                        .ok_or_else(|| rt(format!("de.emit: can't pass a {}", v.type_name()))),
+                })
+                .collect::<mlua::Result<Vec<_>>>()?;
+            c.emit(name, args);
             Ok(())
         })?,
     )?;
@@ -865,6 +952,30 @@ pub fn install(lua: &Lua, core: &Shared, is_restart: bool) -> mlua::Result<()> {
         func(lua, core, |_, c, id: u64| {
             c.timers.retain(|t| t.id != id);
             Ok(())
+        })?,
+    )?;
+
+    // --- game mode (#41): de.gamemode() -> active, client; de.gamemode(true|false|"auto")
+    let core2 = core.clone();
+    de.set(
+        "gamemode",
+        lua.create_function(move |lua, arg: Value| {
+            let active = {
+                let mut c = core2.try_borrow_mut().map_err(|_| rt("de API called re-entrantly"))?;
+                match arg {
+                    Value::Nil => {}
+                    Value::Boolean(b) => c.game.forced = Some(b),
+                    Value::String(s) if &*s.to_str()? == "auto" => c.game.forced = None,
+                    _ => return Err(rt("gamemode: expected true, false or \"auto\"")),
+                }
+                c.game_update();
+                c.game.active
+            };
+            let client = match active {
+                Some((Some(w), _)) => client_value(lua, &core2, w)?,
+                _ => Value::Nil,
+            };
+            Ok((active.is_some(), client))
         })?,
     )?;
 
@@ -899,6 +1010,7 @@ pub fn install(lua: &Lua, core: &Shared, is_restart: bool) -> mlua::Result<()> {
                 file: None,
                 save: cfg.save,
                 clipboard: cfg.clipboard,
+                delay: 0.0,
             };
             let mode =
                 |s: &str| crate::shot::Mode::parse(s).ok_or_else(|| rt(format!("screenshot: unknown mode '{s}'")));
@@ -919,6 +1031,9 @@ pub fn install(lua: &Lua, core: &Shared, is_restart: bool) -> mlua::Result<()> {
                     if let Some(b) = t.get::<Option<bool>>("clipboard")? {
                         opts.clipboard = b;
                     }
+                    if let Some(d) = t.get::<Option<f64>>("delay")? {
+                        opts.delay = if d.is_finite() { d.max(0.0) } else { 0.0 };
+                    }
                 }
                 _ => return Err(rt("screenshot: expected nil, a mode string or an options table")),
             }
@@ -931,6 +1046,19 @@ pub fn install(lua: &Lua, core: &Shared, is_restart: bool) -> mlua::Result<()> {
 
     // --- process / session
     de.set("spawn", lua.create_function(|_, cmd: String| spawn(&cmd).map_err(|e| rt(format!("spawn '{cmd}': {e}"))))?)?;
+    // de.spawn_read(cmd, function(stdout, status) end, { timeout = secs })
+    de.set(
+        "spawn_read",
+        func(lua, core, |_, c, (cmd, f, opts): (String, Function, Option<Table>)| {
+            let timeout = match &opts {
+                Some(o) => o.get::<Option<f64>>("timeout")?,
+                None => None,
+            }
+            .filter(|t| *t > 0.0 && t.is_finite())
+            .map(std::time::Duration::from_secs_f64);
+            c.procs.spawn(&cmd, f, timeout).map_err(|e| rt(format!("spawn_read '{cmd}': {e}")))
+        })?,
+    )?;
     de.set(
         "quit",
         func(lua, core, |_, c, ()| {
@@ -1233,7 +1361,7 @@ pub fn install(lua: &Lua, core: &Shared, is_restart: bool) -> mlua::Result<()> {
         "widget",
         func(lua, core, |_, c, t: Table| {
             let name: String = t.get("name").map_err(|_| rt("bar.widget: 'name' is required"))?;
-            if ["workspaces", "layout", "title", "status", "radar"].contains(&name.as_str()) {
+            if ["workspaces", "layout", "title", "status", "radar", "tray"].contains(&name.as_str()) {
                 return Err(rt(format!("bar.widget: '{name}' is a built-in widget name")));
             }
             let update: Option<Function> = t.get("update")?;
@@ -1315,7 +1443,32 @@ pub fn install(lua: &Lua, core: &Shared, is_restart: bool) -> mlua::Result<()> {
 
     // --- util
     let util = lua.create_table()?;
-    util.set("executables", lua.create_function(|_, ()| Ok(executables()))?)?;
+    // Launcher data (issue #17): cached, rescanned only when a directory changes.
+    util.set("executables", lua.create_function(|_, ()| Ok(crate::apps::executables().to_vec()))?)?;
+    util.set(
+        "apps",
+        lua.create_function(|lua, ()| {
+            let out = lua.create_table()?;
+            for a in crate::apps::apps().iter() {
+                let t = lua.create_table()?;
+                t.set("id", a.id.as_str())?;
+                t.set("name", a.name.as_str())?;
+                t.set("generic", a.generic.as_str())?;
+                t.set("comment", a.comment.as_str())?;
+                t.set("keywords", a.keywords.clone())?;
+                t.set("exec", a.exec.as_str())?;
+                t.set("terminal", a.terminal)?;
+                t.set("icon", a.icon.as_str())?;
+                out.push(t)?;
+            }
+            Ok(out)
+        })?,
+    )?;
+    util.set("usage", lua.create_function(|_, ()| Ok(crate::apps::usage()))?)?;
+    util.set(
+        "count_use",
+        lua.create_function(|_, key: String| crate::apps::count_use(&key).map_err(|e| rt(format!("count_use: {e}"))))?,
+    )?;
     util.set(
         "exe",
         lua.create_function(|_, ()| {
@@ -1333,6 +1486,71 @@ pub fn install(lua: &Lua, core: &Shared, is_restart: bool) -> mlua::Result<()> {
         })?,
     )?;
     de.set("util", util)?;
+
+    // --- debugging
+    let debug = lua.create_table()?;
+    // Exercises panic recovery (#5): the session must survive this.
+    debug.set(
+        "panic",
+        lua.create_function(|_, msg: Option<String>| -> mlua::Result<()> {
+            panic!("de.debug.panic: {}", msg.unwrap_or_else(|| "test".into()))
+        })?,
+    )?;
+    // Main-loop latency (#42): de.debug.stats() / stats_text() / stats_reset()
+    debug.set(
+        "stats",
+        lua.create_function(|lua, ()| {
+            let p = crate::latency::snapshot();
+            let now = std::time::Instant::now();
+            let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+            let t = lua.create_table()?;
+            t.set("turns", p.turns)?;
+            t.set("busy_ms", ms(p.busy))?;
+            t.set("uptime", now.duration_since(p.since).as_secs_f64())?;
+            let hist = lua.create_table()?;
+            for (i, n) in p.hist.iter().enumerate() {
+                hist.set(crate::latency::bucket_name(i), *n)?;
+            }
+            t.set("histogram", hist)?;
+            let slow = |s: &crate::latency::Slow| -> mlua::Result<Table> {
+                let r = lua.create_table()?;
+                r.set("ms", ms(s.took))?;
+                r.set("what", s.what.as_str())?;
+                r.set("step_ms", ms(s.step))?;
+                r.set("ago", now.duration_since(s.at).as_secs_f64())?;
+                Ok(r)
+            };
+            if let Some(w) = &p.worst {
+                t.set("worst", slow(w)?)?;
+            }
+            let mins = lua.create_table()?;
+            for m in p.minutes.iter().rev() {
+                let r = lua.create_table()?;
+                r.set("ago", now.duration_since(m.start).as_secs_f64())?;
+                r.set("turns", m.turns)?;
+                r.set("busy_ms", ms(m.busy))?;
+                r.set("worst_ms", ms(m.worst))?;
+                r.set("what", m.what.as_str())?;
+                mins.push(r)?;
+            }
+            t.set("minutes", mins)?;
+            let recent = lua.create_table()?;
+            for s in p.recent.iter().rev() {
+                recent.push(slow(s)?)?;
+            }
+            t.set("slow", recent)?;
+            Ok(t)
+        })?,
+    )?;
+    debug.set("stats_text", lua.create_function(|_, ()| Ok(crate::latency::report()))?)?;
+    debug.set(
+        "stats_reset",
+        lua.create_function(|_, ()| {
+            crate::latency::reset();
+            Ok(())
+        })?,
+    )?;
+    de.set("debug", debug)?;
 
     lua.globals().set("de", de)?;
     Ok(())

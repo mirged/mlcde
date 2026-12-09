@@ -10,7 +10,9 @@ function de.util.trim(s)
   return (s:gsub("^%s+", ""):gsub("%s+$", ""))
 end
 
---- Runs a shell command and returns its trimmed stdout (blocking!).
+--- Runs a shell command and returns its trimmed stdout. This blocks the
+--- whole WM while the command runs: in widgets and hooks, use
+--- de.spawn_read(cmd, function(stdout, status) ... end) instead.
 function de.util.read(cmd)
   local f = io.popen(cmd .. " 2>/dev/null")
   if not f then return "" end
@@ -146,13 +148,77 @@ end)
 ------------------------------------------------------------------------
 -- Menus
 
+--- Application launcher: installed applications (.desktop files) by name,
+--- then the other commands on $PATH; the most used come first. Typing a
+--- command that isn't listed and pressing Shift+Return runs it as is.
+--- opts: prompt, terminal (for Terminal=true apps; default $TERMINAL or xterm),
+--- commands (false: applications only).
 function de.launcher(opts)
   opts = opts or {}
+  local usage = de.util.usage()
+  local entries, taken = {}, {}
+  local names = {}
+  for _, a in ipairs(de.util.apps()) do
+    names[a.name] = (names[a.name] or 0) + 1
+  end
+  for _, a in ipairs(de.util.apps()) do
+    local label = a.name
+    -- two apps with the same name: tell them apart
+    if names[a.name] > 1 then label = a.name .. "  (" .. a.id:gsub("%.desktop$", "") .. ")" end
+    table.insert(entries, { label = label, app = a, key = "app:" .. a.id })
+    taken[(a.exec:match("^(%S+)") or ""):match("([^/]+)$") or ""] = true
+  end
+  if opts.commands ~= false then
+    for _, e in ipairs(de.util.executables()) do
+      if not taken[e] then table.insert(entries, { label = e, cmd = e, key = "cmd:" .. e }) end
+    end
+  end
+  -- stable sort: most used first, apps before commands otherwise
+  for i, e in ipairs(entries) do e.i = i end
+  table.sort(entries, function(a, b)
+    local ua, ub = usage[a.key] or 0, usage[b.key] or 0
+    if ua ~= ub then return ua > ub end
+    return a.i < b.i
+  end)
+  local items = {}
+  for i, e in ipairs(entries) do items[i] = e.label end
+  local terminal = opts.terminal or os.getenv("TERMINAL") or "xterm"
   de.menu {
     prompt = opts.prompt or "run",
-    items = de.util.executables(),
+    items = items,
     allow_custom = true,
-    on_select = function(cmd) de.spawn(cmd) end,
+    on_select = function(text, i)
+      local e = i and entries[i]
+      if not e then
+        de.util.count_use("cmd:" .. text)
+        return de.spawn(text)
+      end
+      de.util.count_use(e.key)
+      if e.app and e.app.terminal then
+        de.spawn(terminal .. " -e " .. e.app.exec)
+      else
+        de.spawn(e.app and e.app.exec or e.cmd)
+      end
+    end,
+  }
+end
+
+--- Recent notifications, newest first; choosing one shows it in the bar.
+function de.notifications.menu()
+  local items, list = {}, de.notifications.history()
+  for i, n in ipairs(list) do
+    local body = n.body:gsub("%s+", " ")
+    items[i] = os.date("%H:%M", n.time) .. "  " .. (n.app ~= "" and n.app .. ": " or "") .. n.summary
+      .. (body ~= "" and "  — " .. body or "")
+  end
+  if #items == 0 then return de.notify("no notifications yet") end
+  de.menu {
+    prompt = "notifications",
+    items = items,
+    on_select = function(_, i)
+      local n = i and list[i]
+      if n then de.notify(n.summary .. (n.body ~= "" and ": " .. n.body or "")) end
+    end,
   }
 end
 
@@ -389,7 +455,32 @@ function de.widgets.battery(name, interval)
   }
 end
 
---- A widget showing the output of a shell command.
+--- A widget that runs `cmd` in the background every `interval` seconds and
+--- shows its trimmed output; it keeps the last value until new output
+--- arrives, so a slow command never blocks the WM. `format(out, status)` may
+--- turn the output into a segment (or a list of them).
+function de.widgets.async(name, cmd, interval, format)
+  interval = interval or 10
+  local busy, last = false, nil
+  return {
+    name = name,
+    interval = interval,
+    update = function()
+      if not busy then
+        busy = true
+        de.spawn_read(cmd, function(out, status)
+          busy = false
+          out = de.util.trim(out)
+          if format then last = format(out, status) else last = out end
+          pcall(de.bar.set, name, last or "")
+        end, { timeout = math.max(5, interval * 3) })
+      end
+      return last
+    end,
+  }
+end
+
+--- A widget showing the output of a shell command (run in the background).
 function de.widgets.command(name, cmd, interval)
-  return { name = name, interval = interval or 10, update = function() return de.util.read(cmd) end }
+  return de.widgets.async(name, cmd .. " 2>/dev/null", interval)
 end

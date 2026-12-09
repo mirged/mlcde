@@ -3,6 +3,8 @@ name = "mlcde"
 version = "0.1.0"
 description = "A light, Lua-scriptable desktop environment (window manager + bar + launcher) for X11"
 license = "MIT"
+repository = "https://github.com/mirged/mlcde"
+readme = "README.md"
 edition = "2024"
 
 [dependencies]
@@ -10,13 +12,54 @@ ab_glyph = "0.2.32"
 libc = "0.2.191"
 glow = "0.16"
 png = "0.18"
+rustybuzz = { version = "0.20", optional = true }
+zune-jpeg = { version = "0.4", default-features = false, features = ["std", "x86"] }
+unicode-bidi = "0.3"
+unicode-segmentation = "1.13"
 x11-dl = "2.21"
 mlua = { version = "0.12.3", features = ["lua54", "vendored"] }
-x11rb = { version = "0.14.0", features = ["randr", "composite", "render", "xinput", "screensaver", "damage", "xfixes", "shape", "allow-unsafe-code"] }
+x11rb = { version = "0.14.0", features = ["randr", "composite", "render", "xinput", "screensaver", "damage", "xfixes", "shape", "shm", "dl-libxcb"] }
+
+[features]
+default = ["shaping"]
+# Text shaping with rustybuzz (ligatures, kerning, Arabic/Indic scripts,
+# emoji sequences); about 0.8 MB. Without it, text is drawn glyph by glyph
+# (bidi reordering, font fallback and colour emoji still work).
+shaping = ["dep:rustybuzz"]
+# Runs the Xvfb integration tests in tests/xvfb.rs (they need Xvfb).
+xtest = []
+
+[dev-dependencies]
+x11rb = { version = "0.14.0", features = ["randr", "xtest"] }
 
 [profile.release]
 opt-level = 3
 lto = true
 codegen-units = 1
-panic = "abort"
+# Panics unwind so the main loop can catch them and keep the session (#5).
 strip = true
+
+# `cargo deb` (cargo install cargo-deb) builds target/debian/mlcde_*.deb.
+[package.metadata.deb]
+maintainer = "Vladislav Buinickij"
+copyright = "mlcde authors, MIT"
+section = "x11"
+priority = "optional"
+extended-description = """\
+A window manager with a status bar, system tray, launcher, screenshots and a \
+settings app in one binary, configured and scripted in Lua. Tectonic mode \
+puts windows on one endless 2D desk; classic mode has tiling workspaces."""
+depends = "$auto, fontconfig"
+recommends = "pulseaudio-utils, x11-xserver-utils, fonts-noto-color-emoji"
+suggests = "xsecurelock | i3lock | slock, picom, xterm"
+provides = "x-window-manager"
+assets = [
+    ["target/release/mlcde", "usr/bin/", "755"],
+    ["mlcde.desktop", "usr/share/xsessions/", "644"],
+    ["doc/mlcde.1", "usr/share/man/man1/", "644"],
+    ["README.md", "usr/share/doc/mlcde/", "644"],
+    ["doc/api.md", "usr/share/doc/mlcde/", "644"],
+    ["examples/init.lua", "usr/share/doc/mlcde/examples/", "644"],
+    ["examples/alacritty.toml", "usr/share/doc/mlcde/examples/", "644"],
+    ["lua/types/de.lua", "usr/share/mlcde/types/", "644"],
+]

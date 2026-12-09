@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      # Lua is vendored and X11 is spoken directly, so a C compiler is all
+      # the build needs; fontconfig and a font let the text tests run.
+      - name: Fonts for the text tests
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fontconfig fonts-dejavu-core
+      - name: Format
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --all-targets --features xtest -- -D warnings
+      - name: Clippy (no default features)
+        run: cargo clippy --all-targets --no-default-features -- -D warnings
+      - name: Test
+        run: cargo test
+      - name: Release build
+        run: cargo build --release
+      - name: Binary size
+        run: |
+          size=$(stat -c %s target/release/mlcde)
+          echo "Release binary: $size bytes ($(numfmt --to=iec-i --suffix=B $size))" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mlcde-x86_64-linux
+          path: target/release/mlcde
+
+  xvfb:
+    # The window manager against a real X server (tests/xvfb.rs).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Xvfb and fonts
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends xvfb fontconfig fonts-dejavu-core
+      - name: Integration tests
+        run: cargo test --features xtest --test xvfb
+
+  release:
+    # On a v* tag: attach the binary and a .deb to the GitHub release.
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [check, xvfb]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --locked
+      - name: Debian package
+        run: cargo install --locked cargo-deb && cargo deb --no-build
+      - name: Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            target/release/mlcde
+            target/debian/*.deb
