@@ -609,8 +609,8 @@ impl Core {
         }
         let bars: Vec<Window> = self.monitors.iter().map(|m| m.bar).filter(|&b| b != NONE).collect();
         let overlays = self.zoom.as_ref().map(|o| o.win).into_iter().chain(self.menu.as_ref().map(|m| m.win));
-        let stack: Vec<Window> =
-            solids.into_iter().chain(bars).chain(floats).chain(pinned).chain(fulls).chain(overlays).collect();
+        let base: Vec<Window> = solids.into_iter().chain(bars).chain(floats).chain(pinned).chain(fulls).collect();
+        let stack: Vec<Window> = self.apply_above_below(base).into_iter().chain(overlays).collect();
         // Restacking every animation frame would be wasted requests.
         if stack != self.last_stack {
             for &w in &stack {
@@ -619,6 +619,7 @@ impl Core {
             self.last_stack = stack;
         }
         self.update_hidden();
+        self.update_workarea();
     }
 
     // ------------------------------------------------------------------

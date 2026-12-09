@@ -378,10 +378,12 @@ de.focused()  de.clients([ws])  de.client(id)
 de.focus("next"|"prev"|client)  de.swap("next"|"prev")  de.zoom()   -- classic: swap with master
 -- client fields: id class instance title workspace floating fullscreen urgent focused visible geometry
 --                pinned on_screen world_geometry (tectonic: world x,y of the outer corner, client w,h)
+--                pid responding (answers _NET_WM_PING) sticky hidden states ({"fullscreen", "above", ...})
 -- client methods: close kill focus move_to(ws) set_floating toggle_floating set_fullscreen
 --                 toggle_fullscreen set_geometry{x,y,w,h} center raise zoom set_border_color
 --                 tectonic: set_world_geometry({x,y,w,h}, {settle=true}) nudge(dx,dy) resize_by(dw,dh)
 --                           set_pinned(b) toggle_pinned() reveal()
+--                 set_sticky(b)   (classic: follows its monitor's workspace; tectonic: pinned)
 
 de.workspace.view(n) current() count() name(n) rename(n,s) previous() next() prev()
              move_focused(n) take_focused(n)

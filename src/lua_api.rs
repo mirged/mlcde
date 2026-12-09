@@ -99,6 +99,24 @@ impl UserData for LuaClient {
             None => Ok(Value::Nil),
         });
         fields.add_field_method_get("pinned", |_, this| Ok(this.read(|_, c| c.pinned)));
+        fields.add_field_method_get("pid", |_, this| Ok(this.read(|_, c| c.pid).flatten()));
+        fields.add_field_method_get("responding", |_, this| Ok(this.read(|core, c| core.responding(c.win))));
+        fields.add_field_method_get("sticky", |_, this| Ok(this.read(|core, c| core.is_sticky(c.win))));
+        fields.add_field_method_get("hidden", |_, this| Ok(this.read(|_, c| c.hidden)));
+        // _NET_WM_STATE atom names without the prefix, e.g. { "fullscreen", "above" }
+        fields.add_field_method_get("states", |_, this| {
+            Ok(this.read(|core, c| {
+                c.net_state
+                    .iter()
+                    .filter_map(|&a| {
+                        use x11rb::protocol::xproto::ConnectionExt;
+                        let r = core.conn.get_atom_name(a).ok()?.reply().ok()?;
+                        let n = String::from_utf8_lossy(&r.name).to_string();
+                        n.strip_prefix("_NET_WM_STATE_").map(|s| s.to_lowercase())
+                    })
+                    .collect::<Vec<_>>()
+            }))
+        });
         fields.add_field_method_get("on_screen", |_, this| Ok(this.read(|core, c| core.on_screen(c.win))));
         // World position of the outer corner, and the client (inner) size, like `geometry`.
         fields.add_field_method_get("world_geometry", |lua, this| {
@@ -172,6 +190,7 @@ impl UserData for LuaClient {
             })
         });
         methods.add_method("set_pinned", |_, this, b: bool| this.write(|c, w| c.set_pinned(w, b)));
+        methods.add_method("set_sticky", |_, this, b: bool| this.write(|c, w| c.set_sticky(w, b)));
         methods.add_method("toggle_pinned", |_, this, ()| {
             this.write(|c, w| {
                 let p = c.clients[&w].pinned;

@@ -25,6 +25,8 @@ use crate::world::anim::Tween;
 
 /// How long a bar notice stays up.
 const NOTICE_TIME: Duration = Duration::from_secs(4);
+/// A client that hasn't answered `_NET_WM_PING` after this is hung.
+const PING_TIMEOUT: Duration = Duration::from_secs(3);
 
 x11rb::atom_manager! {
     pub Atoms: AtomsCookie {
@@ -45,6 +47,38 @@ x11rb::atom_manager! {
         _NET_WM_STATE_FULLSCREEN,
         _NET_WM_STATE_DEMANDS_ATTENTION,
         _NET_WM_STATE_HIDDEN,
+        _NET_WM_STATE_ABOVE,
+        _NET_WM_STATE_BELOW,
+        _NET_WM_STATE_STICKY,
+        _NET_WM_STATE_MAXIMIZED_VERT,
+        _NET_WM_STATE_MAXIMIZED_HORZ,
+        _NET_WM_STATE_SKIP_TASKBAR,
+        _NET_WM_STATE_SKIP_PAGER,
+        _NET_WM_ALLOWED_ACTIONS,
+        _NET_WM_ACTION_MOVE,
+        _NET_WM_ACTION_RESIZE,
+        _NET_WM_ACTION_FULLSCREEN,
+        _NET_WM_ACTION_CLOSE,
+        _NET_WM_ACTION_CHANGE_DESKTOP,
+        _NET_WM_ACTION_ABOVE,
+        _NET_WM_ACTION_BELOW,
+        _NET_WM_ACTION_MAXIMIZE_HORZ,
+        _NET_WM_ACTION_MAXIMIZE_VERT,
+        _NET_WM_ACTION_STICK,
+        _NET_WORKAREA,
+        _NET_FRAME_EXTENTS,
+        _NET_REQUEST_FRAME_EXTENTS,
+        _NET_DESKTOP_VIEWPORT,
+        _NET_DESKTOP_GEOMETRY,
+        _NET_WM_PID,
+        _NET_WM_PING,
+        _NET_WM_WINDOW_TYPE_NOTIFICATION,
+        _NET_WM_WINDOW_TYPE_MENU,
+        _NET_WM_WINDOW_TYPE_POPUP_MENU,
+        _NET_WM_WINDOW_TYPE_DROPDOWN_MENU,
+        _NET_WM_WINDOW_TYPE_TOOLTIP,
+        _NET_WM_WINDOW_TYPE_COMBO,
+        _NET_WM_WINDOW_TYPE_DND,
         _NET_ACTIVE_WINDOW,
         _NET_CLIENT_LIST,
         _NET_CLOSE_WINDOW,
@@ -139,6 +173,14 @@ pub struct Client {
     /// Parked out of sight: `_NET_WM_STATE_HIDDEN` and WM_STATE = Iconic are set,
     /// so apps can stop rendering (issue #8). The window stays mapped.
     pub hidden: bool,
+    /// Floating geometry before `_NET_WM_STATE_MAXIMIZED_*` was set.
+    pub pre_max: Option<Rect>,
+    /// `_NET_WM_PID`, if set.
+    pub pid: Option<u32>,
+    /// The client answers `_NET_WM_PING`; when the last ping was sent and
+    /// not yet answered.
+    pub ping: bool,
+    pub ping_sent: Option<Instant>,
     pub fixed: bool,
     pub never_focus: bool,
     pub can_delete: bool,
@@ -308,6 +350,8 @@ pub struct Core {
     pub pan_user: bool,
     pub pan_pending: bool,
     pub last_stack: Vec<Window>,
+    /// What `_NET_WORKAREA` was last written from.
+    pub last_workarea: Vec<u32>,
     pub running: bool,
     pub restart: bool,
     pub started: bool,
@@ -403,6 +447,28 @@ impl Core {
             atoms._NET_WM_STATE_FULLSCREEN,
             atoms._NET_WM_STATE_DEMANDS_ATTENTION,
             atoms._NET_WM_STATE_HIDDEN,
+            atoms._NET_WM_STATE_ABOVE,
+            atoms._NET_WM_STATE_BELOW,
+            atoms._NET_WM_STATE_STICKY,
+            atoms._NET_WM_STATE_MAXIMIZED_VERT,
+            atoms._NET_WM_STATE_MAXIMIZED_HORZ,
+            atoms._NET_WM_STATE_SKIP_TASKBAR,
+            atoms._NET_WM_STATE_SKIP_PAGER,
+            atoms._NET_WM_ALLOWED_ACTIONS,
+            atoms._NET_WORKAREA,
+            atoms._NET_FRAME_EXTENTS,
+            atoms._NET_REQUEST_FRAME_EXTENTS,
+            atoms._NET_DESKTOP_VIEWPORT,
+            atoms._NET_DESKTOP_GEOMETRY,
+            atoms._NET_WM_PID,
+            atoms._NET_WM_PING,
+            atoms._NET_WM_WINDOW_TYPE_NOTIFICATION,
+            atoms._NET_WM_WINDOW_TYPE_MENU,
+            atoms._NET_WM_WINDOW_TYPE_POPUP_MENU,
+            atoms._NET_WM_WINDOW_TYPE_DROPDOWN_MENU,
+            atoms._NET_WM_WINDOW_TYPE_TOOLTIP,
+            atoms._NET_WM_WINDOW_TYPE_UTILITY,
+            atoms._NET_WM_WINDOW_TYPE_SPLASH,
             atoms._NET_ACTIVE_WINDOW,
             atoms._NET_CLIENT_LIST,
             atoms._NET_CLOSE_WINDOW,
@@ -487,6 +553,7 @@ impl Core {
             pan_user: false,
             pan_pending: false,
             last_stack: vec![],
+            last_workarea: vec![],
             running: true,
             restart: false,
             started: false,
@@ -862,12 +929,13 @@ impl Core {
                 c.pinned as u32,
             ],
         );
+        let desktop = if c.net_state.contains(&self.atoms._NET_WM_STATE_STICKY) { 0xFFFF_FFFF } else { c.ws as u32 };
         let _ = self.conn.change_property32(
             PropMode::REPLACE,
             c.win,
             self.atoms._NET_WM_DESKTOP,
             AtomEnum::CARDINAL,
-            &[c.ws as u32],
+            &[desktop],
         );
     }
 
@@ -1008,7 +1076,21 @@ impl Core {
         }
         let transient = info.transient_for.and_then(|t| self.clients.get(&t).map(|c| c.ws));
         let mut ws = transient.unwrap_or_else(|| self.cur_ws());
+        // Notifications, menus and tooltips that aren't override-redirect:
+        // float them where they asked to be, and don't give them focus.
+        let popup = [
+            a._NET_WM_WINDOW_TYPE_NOTIFICATION,
+            a._NET_WM_WINDOW_TYPE_MENU,
+            a._NET_WM_WINDOW_TYPE_POPUP_MENU,
+            a._NET_WM_WINDOW_TYPE_DROPDOWN_MENU,
+            a._NET_WM_WINDOW_TYPE_TOOLTIP,
+            a._NET_WM_WINDOW_TYPE_COMBO,
+            a._NET_WM_WINDOW_TYPE_DND,
+        ]
+        .iter()
+        .any(|t| info.types.contains(t));
         let mut floating = info.fixed
+            || popup
             || transient.is_some()
             || info.transient_for.is_some()
             || [
@@ -1041,7 +1123,7 @@ impl Core {
         fg.w = fg.w.min(area.w);
         fg.h = fg.h.min(area.h);
         let on_screen = self.monitors.iter().any(|m| m.rect.contains(fg.x + fg.w / 2, fg.y + fg.h / 2));
-        if (fg.x == 0 && fg.y == 0) || !on_screen || transient.is_some() {
+        if !popup && ((fg.x == 0 && fg.y == 0) || !on_screen || transient.is_some()) {
             let parent = info.transient_for.and_then(|t| self.clients.get(&t)).map(|c| c.geom).unwrap_or(area);
             fg.x = parent.x + (parent.w - fg.w) / 2;
             fg.y = parent.y + (parent.h - fg.h) / 2;
@@ -1057,9 +1139,13 @@ impl Core {
             fullscreen: false,
             urgent: false,
             hidden: false,
+            pre_max: None,
+            pid: self.prop32(win, self.atoms._NET_WM_PID, 1).first().copied(),
+            ping: info.protocols.contains(&self.atoms._NET_WM_PING),
+            ping_sent: None,
             net_state: info.net_state.clone(),
             fixed: info.fixed,
-            never_focus: info.never_focus,
+            never_focus: info.never_focus || popup,
             can_delete: info.protocols.contains(&self.atoms.WM_DELETE_WINDOW),
             take_focus: info.protocols.contains(&self.atoms.WM_TAKE_FOCUS),
             class: info.class,
@@ -1109,8 +1195,33 @@ impl Core {
         }
         // Left over from before a restart: the next arrangement decides again.
         self.set_net_state(win, self.atoms._NET_WM_STATE_HIDDEN, false);
+        if info.net_state.contains(&self.atoms._NET_WM_STATE_STICKY) || self.sticky_desktop(win) {
+            self.set_sticky(win, true);
+        }
+        let allowed = [
+            self.atoms._NET_WM_ACTION_MOVE,
+            self.atoms._NET_WM_ACTION_RESIZE,
+            self.atoms._NET_WM_ACTION_FULLSCREEN,
+            self.atoms._NET_WM_ACTION_CLOSE,
+            self.atoms._NET_WM_ACTION_CHANGE_DESKTOP,
+            self.atoms._NET_WM_ACTION_ABOVE,
+            self.atoms._NET_WM_ACTION_BELOW,
+            self.atoms._NET_WM_ACTION_MAXIMIZE_HORZ,
+            self.atoms._NET_WM_ACTION_MAXIMIZE_VERT,
+            self.atoms._NET_WM_ACTION_STICK,
+        ];
+        let _ = self.conn.change_property32(
+            PropMode::REPLACE,
+            win,
+            self.atoms._NET_WM_ALLOWED_ACTIONS,
+            AtomEnum::ATOM,
+            &allowed,
+        );
+        self.set_frame_extents(win, bw as u32);
         self.pending_map.push(win);
-        self.pending_focus = Some(win);
+        if !popup {
+            self.pending_focus = Some(win);
+        }
         self.dirty_layout = true;
         self.dirty_bar = true;
         self.emit("manage", vec![Arg::Client(win)]);
@@ -1344,14 +1455,38 @@ impl Core {
         let _ = self.conn.send_event(false, win, EventMask::NO_EVENT, ev);
     }
 
+    /// Asks the window to close. A client that supports `_NET_WM_PING` is
+    /// pinged too: if it hasn't answered a ping within PING_TIMEOUT when
+    /// asked again, it is hung and gets killed.
     pub fn close(&mut self, win: Window) {
-        match self.clients.get(&win) {
-            Some(c) if c.can_delete => self.send_protocol(win, self.atoms.WM_DELETE_WINDOW),
-            Some(_) => {
-                let _ = self.conn.kill_client(win);
-            }
-            None => {}
+        let Some(c) = self.clients.get(&win) else { return };
+        if !c.can_delete {
+            let _ = self.conn.kill_client(win);
+            return;
         }
+        if c.ping_sent.is_some_and(|t| t.elapsed() > PING_TIMEOUT) {
+            crate::log::warn!("wm", "{:#x} ({}) doesn't answer pings: killing it", win, c.class);
+            self.kill(win);
+            return;
+        }
+        self.send_protocol(win, self.atoms.WM_DELETE_WINDOW);
+        if c.ping && c.ping_sent.is_none() {
+            let ev = ClientMessageEvent::new(
+                32,
+                win,
+                self.atoms.WM_PROTOCOLS,
+                [self.atoms._NET_WM_PING, CURRENT_TIME, win, 0, 0],
+            );
+            let _ = self.conn.send_event(false, win, EventMask::NO_EVENT, ev);
+            if let Some(c) = self.clients.get_mut(&win) {
+                c.ping_sent = Some(Instant::now());
+            }
+        }
+    }
+
+    /// Whether the client answered its last ping (or was never pinged).
+    pub fn responding(&self, win: Window) -> bool {
+        self.clients.get(&win).is_none_or(|c| c.ping_sent.is_none_or(|t| t.elapsed() <= PING_TIMEOUT))
     }
 
     pub fn kill(&mut self, win: Window) {
@@ -1434,6 +1569,11 @@ impl Core {
         }
         self.monitors[cur].prev_ws = old;
         self.monitors[cur].ws = ws;
+        // Sticky windows come along to the newly shown workspace.
+        let sticky: Vec<Window> = self.workspaces[old].clients.iter().copied().filter(|&w| self.is_sticky(w)).collect();
+        for w in sticky {
+            self.move_to_ws(w, ws);
+        }
         self.telemetry.tax("workspace_switch");
         self.dirty_layout = true;
         self.dirty_bar = true;
@@ -1522,6 +1662,120 @@ impl Core {
             self.conn.change_property32(PropMode::REPLACE, win, self.atoms._NET_WM_STATE, AtomEnum::ATOM, &c.net_state);
     }
 
+    /// `_NET_FRAME_EXTENTS`: mlcde draws no decorations, only the X border.
+    fn set_frame_extents(&self, win: Window, bw: u32) {
+        let _ = self.conn.change_property32(
+            PropMode::REPLACE,
+            win,
+            self.atoms._NET_FRAME_EXTENTS,
+            AtomEnum::CARDINAL,
+            &[bw, bw, bw, bw],
+        );
+    }
+
+    /// The client asked for `_NET_WM_DESKTOP = 0xFFFFFFFF` (all desktops).
+    fn sticky_desktop(&self, win: Window) -> bool {
+        self.prop32(win, self.atoms._NET_WM_DESKTOP, 1).first() == Some(&0xFFFF_FFFF)
+    }
+
+    /// Sticky windows show on every workspace (classic: they follow their
+    /// monitor's workspace; tectonic: they are pinned to the screen).
+    pub fn set_sticky(&mut self, win: Window, on: bool) {
+        if !self.clients.contains_key(&win) {
+            return;
+        }
+        self.set_net_state(win, self.atoms._NET_WM_STATE_STICKY, on);
+        if self.tectonic() {
+            self.set_pinned(win, on);
+        }
+        if let Some(c) = self.clients.get(&win) {
+            self.save_state(c);
+        }
+        self.dirty_layout = true;
+    }
+
+    pub fn is_sticky(&self, win: Window) -> bool {
+        self.clients.get(&win).is_some_and(|c| c.net_state.contains(&self.atoms._NET_WM_STATE_STICKY))
+    }
+
+    /// `_NET_WM_STATE_MAXIMIZED_VERT/HORZ`: a floating window fills its
+    /// monitor's work area in that direction; a tiled one keeps its tile.
+    fn set_maximized(&mut self, win: Window, atom: Atom, on: bool) {
+        self.set_net_state(win, atom, on);
+        let vert = atom == self.atoms._NET_WM_STATE_MAXIMIZED_VERT;
+        let Some(c) = self.clients.get(&win) else { return };
+        let other =
+            if vert { self.atoms._NET_WM_STATE_MAXIMIZED_HORZ } else { self.atoms._NET_WM_STATE_MAXIMIZED_VERT };
+        let other_on = c.net_state.contains(&other);
+        let area = self.work_area(self.monitor_for_rect(&c.float_geom));
+        let bw2 = 2 * self.cfg.border_width as i32;
+        let Some(c) = self.clients.get_mut(&win) else { return };
+        if on {
+            let base = *c.pre_max.get_or_insert(c.float_geom);
+            let g = &mut c.float_geom;
+            if vert {
+                (g.y, g.h) = (area.y, area.h - bw2);
+                if !other_on {
+                    (g.x, g.w) = (base.x, base.w);
+                }
+            } else {
+                (g.x, g.w) = (area.x, area.w - bw2);
+                if !other_on {
+                    (g.y, g.h) = (base.y, base.h);
+                }
+            }
+        } else if let Some(base) = c.pre_max {
+            let g = &mut c.float_geom;
+            if vert {
+                (g.y, g.h) = (base.y, base.h);
+            } else {
+                (g.x, g.w) = (base.x, base.w);
+            }
+            if !other_on {
+                c.pre_max = None;
+            }
+        }
+        self.dirty_layout = true;
+    }
+
+    /// Writes `_NET_WORKAREA` (the first monitor's work area, for every
+    /// desktop), `_NET_DESKTOP_GEOMETRY` and `_NET_DESKTOP_VIEWPORT` when they change.
+    pub fn update_workarea(&mut self) {
+        if self.monitors.is_empty() {
+            return;
+        }
+        let a = self.work_area(0);
+        let n = self.workspaces.len().max(1);
+        let key =
+            vec![a.x as u32, a.y as u32, a.w as u32, a.h as u32, n as u32, self.screen_w as u32, self.screen_h as u32];
+        if key == self.last_workarea {
+            return;
+        }
+        let area: Vec<u32> = (0..n).flat_map(|_| key[..4].iter().copied()).collect();
+        let _ = self.conn.change_property32(
+            PropMode::REPLACE,
+            self.root,
+            self.atoms._NET_WORKAREA,
+            AtomEnum::CARDINAL,
+            &area,
+        );
+        let _ = self.conn.change_property32(
+            PropMode::REPLACE,
+            self.root,
+            self.atoms._NET_DESKTOP_GEOMETRY,
+            AtomEnum::CARDINAL,
+            &[self.screen_w as u32, self.screen_h as u32],
+        );
+        let _ = self.conn.change_property32(
+            PropMode::REPLACE,
+            self.root,
+            self.atoms._NET_DESKTOP_VIEWPORT,
+            AtomEnum::CARDINAL,
+            &vec![0; 2 * n],
+        );
+        self.last_workarea = key;
+    }
+
     /// The one place urgency changes, whether it comes from WM_HINTS or
     /// `_NET_WM_STATE_DEMANDS_ATTENTION`: border colour, bar, the
     /// `urgent` hook, and the state property. The focused window is never urgent.
@@ -1558,8 +1812,12 @@ impl Core {
         if c.geom == inner && c.border == bw {
             return;
         }
+        let border_changed = c.border != bw;
         c.geom = inner;
         c.border = bw;
+        if border_changed {
+            self.set_frame_extents(win, bw as u32);
+        }
         let aux = ConfigureWindowAux::new()
             .x(inner.x)
             .y(inner.y)
@@ -1675,10 +1933,12 @@ impl Core {
             .into_iter()
             .chain(self.menu.as_ref().map(|m| m.win))
             .chain(self.picker.as_ref().map(|p| p.win));
-        for w in stack.into_iter().chain(bars).chain(floats).chain(fulls).chain(menu) {
+        let order: Vec<Window> = stack.into_iter().chain(bars).chain(floats).chain(fulls).collect();
+        for w in self.apply_above_below(order).into_iter().chain(menu) {
             let _ = self.conn.configure_window(w, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
         }
         self.update_hidden();
+        self.update_workarea();
     }
 
     /// Marks windows that are out of sight as hidden (and the others as not):
@@ -1722,6 +1982,16 @@ impl Core {
             self.atoms.WM_STATE,
             &[state, NONE],
         );
+    }
+
+    /// Moves `_NET_WM_STATE_BELOW` windows to the bottom of a bottom-to-top
+    /// stacking order and `_NET_WM_STATE_ABOVE` ones to the top.
+    pub fn apply_above_below(&self, order: Vec<Window>) -> Vec<Window> {
+        let has = |w: &Window, a: Atom| self.clients.get(w).is_some_and(|c| c.net_state.contains(&a));
+        let (above, below) = (self.atoms._NET_WM_STATE_ABOVE, self.atoms._NET_WM_STATE_BELOW);
+        let (low, rest): (Vec<Window>, Vec<Window>) = order.into_iter().partition(|w| has(w, below));
+        let (high, mid): (Vec<Window>, Vec<Window>) = rest.into_iter().partition(|w| has(w, above));
+        low.into_iter().chain(mid).chain(high).collect()
     }
 
     pub fn map_pending(&mut self) {
@@ -2259,6 +2529,9 @@ impl Core {
         if e.type_ == a._NET_WM_STATE {
             // data: [action (0 remove, 1 add, 2 toggle), first atom, second atom, source]
             let (fs, attention) = (a._NET_WM_STATE_FULLSCREEN, a._NET_WM_STATE_DEMANDS_ATTENTION);
+            let (above, below, sticky) = (a._NET_WM_STATE_ABOVE, a._NET_WM_STATE_BELOW, a._NET_WM_STATE_STICKY);
+            let (mv, mh) = (a._NET_WM_STATE_MAXIMIZED_VERT, a._NET_WM_STATE_MAXIMIZED_HORZ);
+            let plain = [a._NET_WM_STATE_SKIP_TASKBAR, a._NET_WM_STATE_SKIP_PAGER];
             for atom in [d[1], d[2]] {
                 if atom == NONE {
                     continue;
@@ -2269,7 +2542,7 @@ impl Core {
                 } else if atom == attention {
                     c.urgent
                 } else {
-                    false
+                    c.net_state.contains(&atom)
                 };
                 let new = match d[0] {
                     0 => false,
@@ -2281,6 +2554,19 @@ impl Core {
                     self.set_fullscreen(e.window, new);
                 } else if atom == attention {
                     self.set_urgent(e.window, new);
+                } else if atom == above || atom == below {
+                    // the two exclude each other
+                    if new {
+                        self.set_net_state(e.window, if atom == above { below } else { above }, false);
+                    }
+                    self.set_net_state(e.window, atom, new);
+                    self.dirty_layout = true;
+                } else if atom == sticky {
+                    self.set_sticky(e.window, new);
+                } else if atom == mv || atom == mh {
+                    self.set_maximized(e.window, atom, new);
+                } else if plain.contains(&atom) {
+                    self.set_net_state(e.window, atom, new);
                 }
             }
         } else if e.type_ == a._NET_ACTIVE_WINDOW {
@@ -2297,7 +2583,22 @@ impl Core {
         } else if e.type_ == a._NET_CLOSE_WINDOW {
             self.close(e.window);
         } else if e.type_ == a._NET_WM_DESKTOP {
-            self.move_to_ws(e.window, d[0] as usize);
+            if d[0] == 0xFFFF_FFFF {
+                self.set_sticky(e.window, true);
+            } else {
+                if self.is_sticky(e.window) {
+                    self.set_sticky(e.window, false);
+                }
+                self.move_to_ws(e.window, d[0] as usize);
+            }
+        } else if e.type_ == a._NET_REQUEST_FRAME_EXTENTS {
+            // asked before mapping, so the client can size itself
+            self.set_frame_extents(e.window, self.cfg.border_width as u32);
+        } else if e.type_ == a.WM_PROTOCOLS && d[0] == a._NET_WM_PING {
+            // the pong: the client sends our ping back to the root window
+            if let Some(c) = self.clients.get_mut(&d[2]) {
+                c.ping_sent = None;
+            }
         }
     }
 
