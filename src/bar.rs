@@ -165,8 +165,10 @@ impl Core {
         if !self.cfg.bar.enabled {
             return;
         }
+        let covered = self.game_monitor();
         for mi in 0..self.monitors.len() {
-            if self.monitors[mi].bar != NONE {
+            // a game covers that bar: don't spend X time on it (#41)
+            if self.monitors[mi].bar != NONE && covered != Some(mi) {
                 self.draw_bar(mi);
             }
         }

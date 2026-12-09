@@ -6,6 +6,7 @@ mod compositor;
 mod config;
 mod dbus;
 mod draw;
+mod gamemode;
 mod input;
 mod ipc;
 mod keys;

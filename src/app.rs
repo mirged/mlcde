@@ -444,6 +444,7 @@ pub fn run(config: Option<PathBuf>) -> Result<(), String> {
         if !core.borrow().running {
             break;
         }
+        guarded(&core, "game mode", || core.borrow_mut().game_update());
         guarded(&core, "the compositor", || core.borrow_mut().comp_update());
         if arranged {
             // Drop EnterNotify events caused by our own window moves.

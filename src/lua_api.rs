@@ -37,6 +37,8 @@ const EVENTS: &[&str] = &[
     "input_device",
     "idle",
     "notification",
+    "screenshot",
+    "gamemode",
 ];
 
 fn rt(msg: impl Into<String>) -> mlua::Error {
@@ -950,6 +952,30 @@ pub fn install(lua: &Lua, core: &Shared, is_restart: bool) -> mlua::Result<()> {
         func(lua, core, |_, c, id: u64| {
             c.timers.retain(|t| t.id != id);
             Ok(())
+        })?,
+    )?;
+
+    // --- game mode (#41): de.gamemode() -> active, client; de.gamemode(true|false|"auto")
+    let core2 = core.clone();
+    de.set(
+        "gamemode",
+        lua.create_function(move |lua, arg: Value| {
+            let active = {
+                let mut c = core2.try_borrow_mut().map_err(|_| rt("de API called re-entrantly"))?;
+                match arg {
+                    Value::Nil => {}
+                    Value::Boolean(b) => c.game.forced = Some(b),
+                    Value::String(s) if &*s.to_str()? == "auto" => c.game.forced = None,
+                    _ => return Err(rt("gamemode: expected true, false or \"auto\"")),
+                }
+                c.game_update();
+                c.game.active
+            };
+            let client = match active {
+                Some((Some(w), _)) => client_value(lua, &core2, w)?,
+                _ => Value::Nil,
+            };
+            Ok((active.is_some(), client))
         })?,
     )?;
 

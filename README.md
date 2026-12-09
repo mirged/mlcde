@@ -310,6 +310,22 @@ which is better for battery life.
 Visual effects (rounded corners, blur, shadows, fades) are planned for a
 separate `--features kast` build (issue #27).
 
+## Game mode
+
+While the focused window is fullscreen on its monitor, or asks for it with
+`_NET_WM_BYPASS_COMPOSITOR = 1`, mlcde does less: the compositor is
+suspended (unless the game asked to stay composited), the bar on the game's
+monitor isn't redrawn, the other bars' widgets update four times less often,
+and telemetry is kept in memory and written when the game loses focus.
+
+```lua
+de.gamemode(true)      -- force it on (false: off; "auto": back to the rules above)
+local on, game = de.gamemode()
+de.on("gamemode", function(on, client)
+  de.spawn(on and "gamemoded -r" or "true")   -- or change the CPU governor, …
+end)
+```
+
 ## Screenshots
 
 Print freezes the screen and dims it: drag a rectangle, or click a window to

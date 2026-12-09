@@ -349,6 +349,7 @@ pub struct Core {
     /// Where the pointer was at the last EnterNotify, or when focus last
     /// changed some other way (see the EnterNotify handler).
     pub enter_at: Option<(i16, i16)>,
+    pub game: crate::gamemode::Game,
     focus_by_pointer: bool,
     pub damage_ready: std::cell::Cell<bool>,
     /// Clipboard contents mlcde serves (screenshots).
@@ -573,6 +574,7 @@ impl Core {
             shot_delayed: None,
             comp_sup: Default::default(),
             enter_at: None,
+            game: Default::default(),
             focus_by_pointer: false,
             damage_ready: Default::default(),
             picker: None,
@@ -2123,7 +2125,9 @@ impl Core {
                 };
                 self.signals.push_back(sig);
                 if let Some(iv) = self.timers[i].interval {
-                    self.timers[i].next = now + iv;
+                    // game mode: bar widgets update less often (#41)
+                    let slow = matches!(self.timers[i].action, TimerAction::Widget(_)) && self.game.active.is_some();
+                    self.timers[i].next = now + if slow { iv * crate::gamemode::SLOWDOWN } else { iv };
                     i += 1;
                 } else {
                     self.timers.remove(i);

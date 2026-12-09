@@ -297,6 +297,9 @@ impl Core {
         if self.zoom.is_some() || self.menu.is_some() || self.picker.is_some() {
             return false;
         }
+        if self.game_wants_bypass() {
+            return true; // game mode (#41)
+        }
         self.clients.iter().any(|(&w, c)| {
             if c.bypass == 2 || !self.is_visible(w) {
                 return false;

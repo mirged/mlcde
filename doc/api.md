@@ -117,6 +117,7 @@ de.button("Mod+3", "resize")
 | `input_device` | name, id, kind |
 | `idle` | `"idle"`, `"active"` or `"lock"` |
 | `screenshot` | path, width, height |
+| `gamemode` | `true, client` when game mode starts, `false` when it ends |
 | `notification` | app, summary, body, urgency (`"low"`/`"normal"`/`"critical"`), id: before its popup shows |
 
 ```lua
@@ -366,6 +367,14 @@ de.on("notification", function(app, summary, body, urgency, id)
   end
 end)
 ```
+
+## Game mode
+
+`de.gamemode(what?)` returns `active, client`. `true` forces game mode on,
+`false` off, `"auto"` goes back to automatic (a focused fullscreen window, or
+one with `_NET_WM_BYPASS_COMPOSITOR = 1`). While it's on the compositor is
+suspended, the game's monitor's bar isn't drawn, widgets tick 4× slower and
+telemetry is buffered. Hook: `gamemode` with `(true, client)` / `(false)`.
 
 ## de.compositor
 

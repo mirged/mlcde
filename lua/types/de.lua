@@ -204,6 +204,7 @@ function de.button(spec, action, opts) end
 ---| "idle" # fn("idle"|"active"|"lock")
 ---| "screenshot" # fn(path, w, h)
 ---| "notification" # fn(app, summary, body, urgency, id): before the popup shows
+---| "gamemode" # fn(on, client?)
 
 --- Adds a hook.
 ---@param event de.Event
@@ -266,6 +267,13 @@ function de.status() end
 function de.lock() end
 --- Locks (if a locker exists) and suspends.
 function de.suspend() end
+
+--- Game mode: with no argument, returns whether it's on and the game.
+--- true forces it on, false off, "auto" follows the focused window again.
+---@param what? boolean|"auto"
+---@return boolean active
+---@return de.Client? game
+function de.gamemode(what) end
 
 ---@class de.ScreenshotOpts
 ---@field mode? "region"|"screen"|"monitor"|"window"
