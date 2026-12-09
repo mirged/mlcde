@@ -10,9 +10,19 @@ ab_glyph = "0.2.32"
 libc = "0.2.191"
 glow = "0.16"
 png = "0.18"
+rustybuzz = { version = "0.20", optional = true }
+unicode-bidi = "0.3"
+unicode-segmentation = "1.13"
 x11-dl = "2.21"
 mlua = { version = "0.12.3", features = ["lua54", "vendored"] }
 x11rb = { version = "0.14.0", features = ["randr", "composite", "render", "xinput", "screensaver", "damage", "xfixes", "shape", "allow-unsafe-code"] }
+
+[features]
+default = ["shaping"]
+# Text shaping with rustybuzz (ligatures, kerning, Arabic/Indic scripts,
+# emoji sequences); about 0.8 MB. Without it, text is drawn glyph by glyph
+# (bidi reordering, font fallback and colour emoji still work).
+shaping = ["dep:rustybuzz"]
 
 [profile.release]
 opt-level = 3

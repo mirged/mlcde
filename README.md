@@ -1,7 +1,7 @@
 # mlcde
 
 A light desktop environment for X11 that you configure and script in Lua. It is
-written in Rust and is a single ~2.3 MB binary that uses about 7 MB of RAM.
+written in Rust and is a single ~4 MB binary that uses about 7 MB of RAM.
 
 It includes:
 
@@ -54,6 +54,13 @@ sudo install -Dm644 mlcde.desktop /usr/share/xsessions/mlcde.desktop   # for dis
 You can also start it from `~/.xinitrc` with `exec mlcde`. Lua 5.4 is vendored
 (built in), so it has no runtime dependencies besides X11 and `fc-match` (used
 for font lookup).
+
+Text is shaped with rustybuzz (ligatures, kerning, combining marks, Arabic
+and Indic scripts, emoji sequences), reordered for right-to-left scripts, and
+drawn with fallback fonts found through fontconfig, including colour emoji
+(e.g. Noto Color Emoji, loaded only once an emoji shows up). Shaping adds
+about 0.8 MB; `cargo build --release --no-default-features` leaves it out
+(3.3 MB) and draws glyph by glyph.
 
 ## Configuration
 
