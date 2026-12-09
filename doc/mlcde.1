@@ -1,0 +1,212 @@
+.TH MLCDE 1 "2026-12-09" "mlcde 0.1.0" "User Commands"
+.SH NAME
+mlcde \- a light, Lua\-scriptable desktop environment for X11
+.SH SYNOPSIS
+.B mlcde
+.RB [ \-c
+.IR file ]
+.br
+.B mlcde msg
+.IR lua\-code " | " \-
+.br
+.B mlcde screenshot
+.RI [ mode ]
+.RB [ \-o
+.IR file ]
+.RB [ \-\-no\-save ]
+.RB [ \-\-no\-clipboard ]
+.br
+.B mlcde settings
+.RI [ panel ]
+.br
+.B mlcde default\-config
+|
+.B config\-path
+|
+.B lua\-stubs
+.br
+.B mlcde telemetry\-report
+.RI [ file ]
+.SH DESCRIPTION
+.B mlcde
+is a window manager, status bar, launcher, system tray, screenshot tool and
+settings app in one binary, configured and scripted in Lua 5.4.
+It has two modes:
+.I tectonic
+(the default), one endless 2D desk you pan a camera over, where windows keep
+their size and never overlap; and
+.IR classic ,
+numbered workspaces with tiling layouts.
+.PP
+Without a subcommand,
+.B mlcde
+starts the window manager on
+.BR $DISPLAY .
+Start it from
+.I ~/.xinitrc
+with
+.BR "exec mlcde" ,
+or pick the
+.B mlcde
+session in a display manager.
+.SH OPTIONS
+.TP
+.BI \-c " file" "\fR, \fP\-\-config " file
+Use
+.I file
+instead of the default config.
+.TP
+.BR \-h ", " \-\-help
+Show a short help.
+.TP
+.BR \-V ", " \-\-version
+Show the version.
+.SH COMMANDS
+.TP
+.BI msg " code"
+Evaluate Lua in the running instance and print the result, e.g.
+.BR "mlcde msg 'return #de.clients()'" .
+With
+.BR \- ,
+the code is read from standard input.
+Exits 1 if the code raised an error.
+.TP
+.BR screenshot " [" region | window | monitor | screen "]"
+Take a screenshot in the running instance.
+.B region
+(the default) lets you drag an area or click a window.
+.B \-o
+.I file
+writes to
+.IR file ;
+.B \-\-no\-save
+and
+.B \-\-no\-clipboard
+skip saving or copying.
+Prints the path once the file is written.
+.TP
+.BR settings " [" sound | mouse | monitors | keyboard | appearance | power ]
+Open the settings window, optionally on one panel.
+.TP
+.B default\-config
+Print the built\-in default config, a starting point for your own:
+.BR "mlcde default\-config > ~/.config/mlcde/init.lua" .
+.TP
+.B config\-path
+Print where the config is looked up.
+.TP
+.B lua\-stubs
+Print LuaLS type annotations for the
+.B de
+API, for editor completion.
+.TP
+.BR telemetry\-report " [\fIfile\fP]"
+Compare classic and tectonic mode from the (opt\-in) telemetry log.
+.SH CONFIGURATION
+The config is a Lua file that calls the
+.B de
+API, e.g.
+.PP
+.RS
+.nf
+de.load_defaults()
+de.config { gap = 10, bar = { position = "bottom" } }
+de.key("Mod+e", function() de.spawn("thunar") end, "file manager")
+.fi
+.RE
+.PP
+If it fails, the error is shown in the bar and the built\-in default is used
+instead.
+.B Mod+Shift+r
+reloads it.
+The full API is described in
+.I doc/api.md
+and the README; every option of
+.B de.config
+appears in
+.BR "mlcde default\-config" .
+.SH ENVIRONMENT
+.TP
+.B DISPLAY
+The X display to manage.
+.TP
+.B MLCDE_MODE
+.B classic
+or
+.BR tectonic :
+the mode the default config starts in.
+.TP
+.B TERMINAL
+The terminal the default config opens with Mod+Return (else the first
+installed of alacritty, kitty, wezterm, ghostty, st, konsole,
+xfce4\-terminal, gnome\-terminal, xterm).
+.TP
+.B MLCDE_SOCKET
+The control socket
+.B mlcde msg
+talks to. The window manager itself ignores an inherited value.
+.TP
+.B MLCDE_LOG
+Log levels, e.g.
+.BR info,compositor=debug .
+.TP
+.BR XDG_CONFIG_HOME ", " XDG_STATE_HOME ", " XDG_DATA_HOME ", " XDG_RUNTIME_DIR
+Where the files below live.
+.TP
+.BR XDG_DATA_DIRS ", " XDG_CURRENT_DESKTOP ", " LANG
+Which applications the launcher lists, and in which language.
+.SH FILES
+.TP
+.I ~/.config/mlcde/init.lua
+The config.
+.TP
+.I ~/.config/mlcde/settings.lua
+Written by the settings app; loaded after init.lua unless
+.B de.settings.enabled
+is false.
+.TP
+.I $XDG_RUNTIME_DIR/mlcde$DISPLAY.sock
+The control socket (in
+.I /tmp/mlcde\-UID/
+without XDG_RUNTIME_DIR). Only the owner can connect.
+.TP
+.I ~/.local/state/mlcde/mlcde.log
+The log; the previous session's is
+.IR mlcde.log.1 .
+.TP
+.I ~/.local/state/mlcde/crash.log
+Written when mlcde crashes; attach it to bug reports.
+.TP
+.I ~/.local/state/mlcde/launcher\-usage
+How often each launcher entry was used.
+.TP
+.I ~/.local/share/mlcde/telemetry.csv
+The telemetry log, if enabled.
+.TP
+.I /usr/share/xsessions/mlcde.desktop
+The display manager session entry.
+.SH EXAMPLES
+Try it nested, without logging out:
+.PP
+.RS
+.nf
+Xephyr :2 \-screen 1280x800 &
+DISPLAY=:2 mlcde
+.fi
+.RE
+.PP
+Move the focused window to workspace 3 from a script:
+.PP
+.RS
+mlcde msg 'local c = de.focused() if c then c:move_to(3) end'
+.RE
+.SH SEE ALSO
+.BR Xephyr (1),
+.BR xinit (1),
+.BR picom (1)
+.SH BUGS
+Report bugs with
+.I mlcde.log
+(and
+.I crash.log
+if there is one) attached.

@@ -60,6 +60,7 @@ It includes:
 cargo build --release
 sudo install -Dm755 target/release/mlcde /usr/local/bin/mlcde
 sudo install -Dm644 mlcde.desktop /usr/share/xsessions/mlcde.desktop   # for display managers
+sudo install -Dm644 doc/mlcde.1 /usr/local/share/man/man1/mlcde.1
 ```
 
 You can also start it from `~/.xinitrc` with `exec mlcde`. Lua 5.4 is vendored
@@ -394,6 +395,9 @@ mlcde telemetry-report        # thrash/hr, tax/hr, rescue rate, median dwell, pa
 ```
 
 ## Lua API
+
+The full reference, with every option, argument and examples, is
+[doc/api.md](doc/api.md); `man mlcde` covers the command line. In short:
 
 Workspaces, monitors and districts are numbered from 1.
 
