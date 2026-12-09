@@ -400,24 +400,6 @@ pub fn spawn(cmd: &str) -> std::io::Result<()> {
     c.status().map(|_| ())
 }
 
-pub fn executables() -> Vec<String> {
-    use std::os::unix::fs::PermissionsExt;
-    let mut out = std::collections::BTreeSet::new();
-    for dir in std::env::var("PATH").unwrap_or_default().split(':') {
-        let Ok(rd) = std::fs::read_dir(dir) else { continue };
-        for e in rd.flatten() {
-            let Ok(md) = e.metadata() else { continue };
-            if md.is_file()
-                && md.permissions().mode() & 0o111 != 0
-                && let Some(n) = e.file_name().to_str()
-            {
-                out.insert(n.to_string());
-            }
-        }
-    }
-    out.into_iter().collect()
-}
-
 // ----------------------------------------------------------------------
 // Installation
 
@@ -1384,7 +1366,32 @@ pub fn install(lua: &Lua, core: &Shared, is_restart: bool) -> mlua::Result<()> {
 
     // --- util
     let util = lua.create_table()?;
-    util.set("executables", lua.create_function(|_, ()| Ok(executables()))?)?;
+    // Launcher data (issue #17): cached, rescanned only when a directory changes.
+    util.set("executables", lua.create_function(|_, ()| Ok(crate::apps::executables().to_vec()))?)?;
+    util.set(
+        "apps",
+        lua.create_function(|lua, ()| {
+            let out = lua.create_table()?;
+            for a in crate::apps::apps().iter() {
+                let t = lua.create_table()?;
+                t.set("id", a.id.as_str())?;
+                t.set("name", a.name.as_str())?;
+                t.set("generic", a.generic.as_str())?;
+                t.set("comment", a.comment.as_str())?;
+                t.set("keywords", a.keywords.clone())?;
+                t.set("exec", a.exec.as_str())?;
+                t.set("terminal", a.terminal)?;
+                t.set("icon", a.icon.as_str())?;
+                out.push(t)?;
+            }
+            Ok(out)
+        })?,
+    )?;
+    util.set("usage", lua.create_function(|_, ()| Ok(crate::apps::usage()))?)?;
+    util.set(
+        "count_use",
+        lua.create_function(|_, key: String| crate::apps::count_use(&key).map_err(|e| rt(format!("count_use: {e}"))))?,
+    )?;
     util.set(
         "exe",
         lua.create_function(|_, ()| {

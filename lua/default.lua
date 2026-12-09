@@ -91,7 +91,7 @@ de.bar.widget(de.widgets.volume())
 local key = de.key
 
 key("Mod+Return",        function() de.spawn(terminal) end, "terminal")
-key("Mod+p",             function() de.launcher() end, "run launcher")
+key("Mod+p",             function() de.launcher { terminal = terminal } end, "run launcher")
 key("Mod+Tab",           function() de.window_switcher() end, "window switcher")
 key("Mod+slash",         function() de.keys_help() end, "list key bindings")
 key("Mod+Shift+q",       function() local c = de.focused(); if c then c:close() end end, "close window")

@@ -1,4 +1,5 @@
 mod app;
+mod apps;
 mod bar;
 mod compositor;
 mod config;

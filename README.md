@@ -38,7 +38,12 @@ It includes:
   in, and scriptable through `de.output`, `de.input`, `de.audio`,
   `de.keyboard` and `de.power`. See [Settings](#settings).
 - **A dmenu-style menu** for the app launcher, window switcher, key-binding
-  help, session menu, or any list you build in Lua.
+  help, session menu, or any list you build in Lua. The launcher (Mod+p)
+  lists installed applications by name (`.desktop` files, honouring
+  `NoDisplay`, `Hidden`, `TryExec`, `OnlyShowIn` and your language), then
+  the other commands on `$PATH`, with the ones you use most first (counted in
+  `~/.local/state/mlcde/launcher-usage`). Both lists are cached and rescanned
+  only when their directories change.
 - **Multi-monitor support** through RandR, xmonad-style (each monitor shows
   one workspace).
 - **EWMH/ICCCM support,** so `wmctrl`, `xdotool`, fullscreen requests,
@@ -433,11 +438,11 @@ de.bar.widget{ name=, text=, update=fn, interval=secs, on_click=fn(button) }
 de.bar.set(name, value)  de.bar.update(name)  de.bar.toggle()
    -- a value is a "string", {text=, fg=, bg=}, or a list of those
 de.menu{ prompt=, items={...}, on_select=fn(text, index), on_cancel=fn, allow_custom=bool }
-de.launcher()  de.window_switcher()  de.keys_help()  de.choose(prompt, {label = fn|cmd})
+de.launcher{terminal=, commands=false}  de.window_switcher()  de.keys_help()  de.choose(prompt, {label = fn|cmd})
 de.rule{ match={class=, instance=, title=}, workspace=, floating=, fullscreen=, center=, geometry=, follow=, callback= }
 de.widgets.clock(fmt) cpu() mem() battery(name) volume() command(name, cmd, interval)
            async(name, cmd, interval, format(out, status))   -- command/volume run in the background
-de.util.read(cmd) run(cmd)   -- these two block the WM while cmd runs: prefer de.spawn_read read_file(path) executables() trim(s) shell_quote(s) serialize(v) idle_ms() exe()
+de.util.read(cmd) run(cmd)   -- these two block the WM while cmd runs: prefer de.spawn_read read_file(path) executables() apps() usage() count_use(key) trim(s) shell_quote(s) serialize(v) idle_ms() exe()
 -- sound, monitors, input devices, keyboard, power, settings: see Settings
 ```
 

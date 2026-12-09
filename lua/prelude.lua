@@ -148,13 +148,58 @@ end)
 ------------------------------------------------------------------------
 -- Menus
 
+--- Application launcher: installed applications (.desktop files) by name,
+--- then the other commands on $PATH; the most used come first. Typing a
+--- command that isn't listed and pressing Shift+Return runs it as is.
+--- opts: prompt, terminal (for Terminal=true apps; default $TERMINAL or xterm),
+--- commands (false: applications only).
 function de.launcher(opts)
   opts = opts or {}
+  local usage = de.util.usage()
+  local entries, taken = {}, {}
+  local names = {}
+  for _, a in ipairs(de.util.apps()) do
+    names[a.name] = (names[a.name] or 0) + 1
+  end
+  for _, a in ipairs(de.util.apps()) do
+    local label = a.name
+    -- two apps with the same name: tell them apart
+    if names[a.name] > 1 then label = a.name .. "  (" .. a.id:gsub("%.desktop$", "") .. ")" end
+    table.insert(entries, { label = label, app = a, key = "app:" .. a.id })
+    taken[(a.exec:match("^(%S+)") or ""):match("([^/]+)$") or ""] = true
+  end
+  if opts.commands ~= false then
+    for _, e in ipairs(de.util.executables()) do
+      if not taken[e] then table.insert(entries, { label = e, cmd = e, key = "cmd:" .. e }) end
+    end
+  end
+  -- stable sort: most used first, apps before commands otherwise
+  for i, e in ipairs(entries) do e.i = i end
+  table.sort(entries, function(a, b)
+    local ua, ub = usage[a.key] or 0, usage[b.key] or 0
+    if ua ~= ub then return ua > ub end
+    return a.i < b.i
+  end)
+  local items = {}
+  for i, e in ipairs(entries) do items[i] = e.label end
+  local terminal = opts.terminal or os.getenv("TERMINAL") or "xterm"
   de.menu {
     prompt = opts.prompt or "run",
-    items = de.util.executables(),
+    items = items,
     allow_custom = true,
-    on_select = function(cmd) de.spawn(cmd) end,
+    on_select = function(text, i)
+      local e = i and entries[i]
+      if not e then
+        de.util.count_use("cmd:" .. text)
+        return de.spawn(text)
+      end
+      de.util.count_use(e.key)
+      if e.app and e.app.terminal then
+        de.spawn(terminal .. " -e " .. e.app.exec)
+      else
+        de.spawn(e.app and e.app.exec or e.cmd)
+      end
+    end,
   }
 end
 
