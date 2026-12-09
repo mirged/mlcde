@@ -1284,7 +1284,7 @@ pub fn install(lua: &Lua, core: &Shared, is_restart: bool) -> mlua::Result<()> {
         "widget",
         func(lua, core, |_, c, t: Table| {
             let name: String = t.get("name").map_err(|_| rt("bar.widget: 'name' is required"))?;
-            if ["workspaces", "layout", "title", "status", "radar"].contains(&name.as_str()) {
+            if ["workspaces", "layout", "title", "status", "radar", "tray"].contains(&name.as_str()) {
                 return Err(rt(format!("bar.widget: '{name}' is a built-in widget name")));
             }
             let update: Option<Function> = t.get("update")?;

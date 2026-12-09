@@ -458,6 +458,25 @@ seconds (default 2; loading the config gets 10x that) is stopped with an error
 in the bar, so a runaway loop can't freeze the session. `de.config{
 lua_timeout = 0 }` turns the limit off.
 
+### Editor support
+
+`mlcde lua-stubs` prints [LuaLS](https://luals.github.io/) type annotations
+for the whole `de` API (functions, client fields and methods, every
+`de.config` option). Put them next to your config for completion and type
+checks:
+
+```sh
+mlcde lua-stubs > ~/.config/mlcde/de.meta.lua
+```
+
+and add `~/.config/mlcde/.luarc.json`:
+
+```json
+{ "runtime.version": "Lua 5.4", "workspace.library": ["de.meta.lua"] }
+```
+
+Regenerate the file after upgrading mlcde. The source is `lua/types/de.lua`.
+
 ### Scripting from outside
 
 ```sh

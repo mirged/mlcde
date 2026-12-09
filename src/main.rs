@@ -34,6 +34,7 @@ USAGE:
     mlcde [-c FILE]            start the window manager
     mlcde msg <lua code>       evaluate Lua in the running instance ('-' reads stdin)
     mlcde default-config       print the built-in default config
+    mlcde lua-stubs            print LuaLS type stubs for the de API (editor completion)
     mlcde config-path          print where the config is looked up
     mlcde screenshot [MODE] [-o FILE] [--no-save] [--no-clipboard]
                                take a screenshot in the running instance; MODE is
@@ -87,6 +88,10 @@ fn main() {
             }
             "default-config" => {
                 print!("{}", app::DEFAULT_CONFIG);
+                return;
+            }
+            "lua-stubs" => {
+                print!("{}", include_str!("../lua/types/de.lua"));
                 return;
             }
             "telemetry-report" => {

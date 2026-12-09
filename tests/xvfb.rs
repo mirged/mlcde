@@ -293,3 +293,26 @@ fn monitors_come_and_go() {
     open_window(&conn, "after");
     s.expect("return #de.clients()", "1");
 }
+
+/// Every function and field of the live `de` API is in the LuaLS stubs
+/// (`mlcde lua-stubs`), so they don't fall behind.
+#[test]
+fn lua_stubs_cover_the_api() {
+    let s = Session::start("tectonic");
+    let names = s.msg(
+        "local out = {} local function walk(t, p, d) for k, v in pairs(t) do \
+         if type(k) == 'string' and not k:match('^_') then \
+         if type(v) == 'table' then if d == 0 then walk(v, p .. k .. '.', 1) end \
+         else out[#out + 1] = p .. k end end end end \
+         walk(de, 'de.', 0) table.sort(out) return #out .. ' ' .. table.concat(out, ' ')",
+    );
+    let stubs = include_str!("../lua/types/de.lua");
+    assert!(names.split(' ').next().and_then(|n| n.parse::<usize>().ok()).unwrap_or(0) > 150, "{names}");
+    let missing: Vec<&str> = names
+        .split(' ')
+        .skip(1)
+        .filter(|n| !n.is_empty())
+        .filter(|n| !stubs.contains(&format!("function {n}(")) && !stubs.contains(&format!("{n} = ")))
+        .collect();
+    assert!(!names.is_empty() && missing.is_empty(), "not in lua/types/de.lua: {missing:?}");
+}
