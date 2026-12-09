@@ -539,6 +539,16 @@ Wayland session: mlcde drops `WAYLAND_DISPLAY` and sets `XDG_SESSION_TYPE=x11`
 for everything it starts. (`gnome-terminal` can still open on the host,
 because it asks an already-running server on the session bus to make the window.)
 
+## Development
+
+```sh
+cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
+```
+
+CI (`.github/workflows/ci.yml`) runs the same on every push and pull request,
+plus clippy without default features and a release build whose size goes in
+the job summary.
+
 ## Not yet implemented
 
 There's no StatusNotifierItem host (run `snixembed` for apps that only do
