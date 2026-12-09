@@ -196,8 +196,11 @@ de.config {
   all of it.
 - **Switching modes** (Mod+Shift+e → switch mode) restarts in place. Going
   tectonic, workspace n becomes district n (bookmark n, one screen-width
-  apart going east) and the windows on screen stay put. Going classic, all
-  windows land in workspace 1.
+  apart going east) and the windows on screen stay put. Going classic, each
+  window goes to the workspace of the district it is in (the one whose
+  screen it overlaps most, or the nearest within half a screen; bookmarks
+  1-9 are workspaces 1-9), others to workspace 1, and the monitor shows the
+  district you were at. So a round trip keeps your arrangement.
 
 ## Zoom view
 
