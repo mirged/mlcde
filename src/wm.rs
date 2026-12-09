@@ -1811,6 +1811,9 @@ impl Core {
         if !self.clip.is_idle() {
             self.clip_expire();
         }
+        if let Some(e) = self.telemetry.take_error() {
+            self.report_error(e);
+        }
     }
 
     // ------------------------------------------------------------------

@@ -27,12 +27,26 @@ const THRASH_RUN: u32 = 3;
 const RESCUE_WINDOW: Duration = Duration::from_secs(10);
 /// Gaps between events longer than this are idle time, not use.
 const IDLE_GAP_MS: u64 = 5 * 60 * 1000;
+/// The file is moved to `<name>.1` (replacing the previous one) past this size.
+const MAX_SIZE: u64 = 10 << 20;
 
 pub fn default_path() -> PathBuf {
     let base = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local").join("share"));
     base.join("mlcde").join("telemetry.csv")
+}
+
+/// Opens the file for appending (writing the header to a new one) and sets
+/// `size` to its length.
+fn open(path: &std::path::Path, size: &mut u64) -> std::io::Result<File> {
+    let mut f = OpenOptions::new().create(true).append(true).open(path)?;
+    *size = f.metadata().map(|m| m.len()).unwrap_or(0);
+    if *size == 0 {
+        f.write_all(HEADER.as_bytes())?;
+        *size = HEADER.len() as u64;
+    }
+    Ok(f)
 }
 
 #[derive(Default)]
@@ -45,6 +59,13 @@ pub struct Telemetry {
     shifts: HashMap<u32, Instant>,
     /// Set while the WM rearranges on its own (mode switch): those pushes aren't the solver fighting the user.
     pub muted: bool,
+    /// Bytes in the current file, for rotation.
+    size: u64,
+    /// Why recording stopped, until the WM has reported it (once).
+    error: Option<String>,
+    /// While set, lines are kept in memory instead of written (game mode, #41).
+    pub hold: bool,
+    held: Vec<u8>,
 }
 
 fn now_ms() -> u128 {
@@ -58,6 +79,7 @@ impl Telemetry {
         if !enabled {
             if self.out.is_some() {
                 self.write("session_end", 0, 0, "");
+                self.flush();
             }
             self.out = None;
             self.path = None;
@@ -68,16 +90,7 @@ impl Telemetry {
             if let Some(dir) = path.parent() {
                 std::fs::create_dir_all(dir).map_err(|e| format!("telemetry: {}: {e}", dir.display()))?;
             }
-            let fresh = std::fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(true);
-            let mut f = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-                .map_err(|e| format!("telemetry: {}: {e}", path.display()))?;
-            if fresh {
-                let _ = f.write_all(HEADER.as_bytes());
-            }
-            self.out = Some(f);
+            self.out = Some(open(&path, &mut self.size).map_err(|e| format!("telemetry: {}: {e}", path.display()))?);
             self.path = Some(path);
             self.mode = "";
         }
@@ -92,11 +105,57 @@ impl Telemetry {
     }
 
     fn write(&mut self, event: &str, client: u32, value: u64, detail: &str) {
-        let Some(f) = self.out.as_mut() else { return };
-        let line = format!("{},{event},{},{client},{value},{detail}\n", now_ms(), self.mode);
-        if f.write_all(line.as_bytes()).is_err() {
-            self.out = None; // disk full or similar: stop quietly
+        if self.out.is_none() {
+            return;
         }
+        let line = format!("{},{event},{},{client},{value},{detail}\n", now_ms(), self.mode);
+        self.held.extend_from_slice(line.as_bytes());
+        if !self.hold {
+            self.flush();
+        }
+    }
+
+    /// Writes the lines kept while `hold` was set (and any pending ones).
+    pub fn flush(&mut self) {
+        if self.held.is_empty() {
+            return;
+        }
+        if self.size + self.held.len() as u64 > MAX_SIZE
+            && let Some(p) = self.path.clone()
+        {
+            self.out = None;
+            let mut old = p.clone().into_os_string();
+            old.push(".1");
+            let r = std::fs::rename(&p, &old).and_then(|_| open(&p, &mut self.size));
+            match r {
+                Ok(f) => self.out = Some(f),
+                Err(e) => return self.fail(format!("telemetry: rotating {}: {e}", p.display())),
+            }
+        }
+        let Some(f) = self.out.as_mut() else { return };
+        let buf = std::mem::take(&mut self.held);
+        match f.write_all(&buf) {
+            Ok(()) => self.size += buf.len() as u64,
+            Err(e) => {
+                let p = self.path.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+                self.fail(format!("telemetry stopped: writing {p}: {e}"));
+            }
+        }
+    }
+
+    fn fail(&mut self, msg: String) {
+        self.out = None;
+        self.held.clear();
+        self.error = Some(msg);
+    }
+
+    /// Why recording stopped, once.
+    pub fn take_error(&mut self) -> Option<String> {
+        self.error.take()
+    }
+
+    pub fn recording(&self) -> bool {
+        self.out.is_some()
     }
 
     pub fn focus(&mut self, new: Option<u32>) {
@@ -146,6 +205,7 @@ impl Telemetry {
 
     pub fn end(&mut self) {
         self.write("session_end", 0, 0, "");
+        self.flush();
     }
 }
 
@@ -268,6 +328,38 @@ pub fn report(path: Option<PathBuf>) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rotates_holds_and_reports_failure() {
+        let dir = std::env::temp_dir().join(format!("mlcde-telemetry-rot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("t.csv");
+        let mut t = Telemetry::default();
+        t.sync(true, p.to_str(), "classic").unwrap();
+        // held lines aren't written until flushed
+        t.hold = true;
+        t.tax("pan");
+        let before = std::fs::metadata(&p).unwrap().len();
+        t.hold = false;
+        t.flush();
+        assert!(std::fs::metadata(&p).unwrap().len() > before);
+        // past MAX_SIZE the file moves to t.csv.1 and a new one starts with the header
+        let detail = "x".repeat(4000);
+        for _ in 0..(MAX_SIZE / 4000 + 2) {
+            t.write("wm_tax", 0, 0, &detail);
+        }
+        let old = dir.join("t.csv.1");
+        assert!(std::fs::metadata(&old).unwrap().len() <= MAX_SIZE);
+        assert!(std::fs::read_to_string(&p).unwrap().starts_with(HEADER));
+        assert!(t.take_error().is_none());
+        // a write error stops recording and is reported once
+        t.out = Some(File::open("/dev/null").unwrap()); // read-only: writes fail
+        t.tax("pan");
+        assert!(t.take_error().is_some_and(|e| e.contains("telemetry stopped")));
+        assert!(t.take_error().is_none() && !t.recording());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn report_counts_events() {

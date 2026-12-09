@@ -33,7 +33,8 @@ de.config {
   },
   -- Records focus changes and WM actions (window ids only, no titles) to
   -- ~/.local/share/mlcde/telemetry.csv; compare the modes with `mlcde telemetry-report`.
-  telemetry = true,
+  -- Off unless you turn it on; the bar says so when recording starts.
+  telemetry = false,
   -- Lock the screen after 10 idle minutes (with the first installed locker:
   -- xsecurelock, i3lock, slock...), turn it off after 15. 0 = never.
   idle = { lock_after = 600, dpms_after = 900 },

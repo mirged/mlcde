@@ -718,8 +718,12 @@ impl Core {
 
     pub fn sync_telemetry(&mut self) {
         let path = self.cfg.telemetry_file.clone();
+        let was = self.telemetry.recording();
         if let Err(e) = self.telemetry.sync(self.cfg.telemetry, path.as_deref(), self.cfg.mode.name()) {
             self.report_error(e);
+        } else if !was && self.telemetry.recording() {
+            let p = path.unwrap_or_else(|| crate::telemetry::default_path().display().to_string());
+            self.notice(format!("telemetry on: recording focus changes (window ids only) to {p}"));
         }
     }
 

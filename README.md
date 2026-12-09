@@ -343,8 +343,10 @@ de.widgets.volume()  de.quick_settings()  de.get_config()
 
 ### Telemetry
 
-With `telemetry = true` (the default config sets it), mlcde appends events to
-`~/.local/share/mlcde/telemetry.csv` (`telemetry_file` overrides). It records
+Telemetry is off by default. With `telemetry = true`, mlcde appends events to
+`~/.local/share/mlcde/telemetry.csv` (`telemetry_file` overrides) and says so
+in the bar when recording starts. Past 10 MB the file moves to
+`telemetry.csv.1`; if writing fails, recording stops with an error in the bar. It records
 window ids and action names only, never titles or classes. It logs focus
 changes with dwell time, "WM tax" (pans, jumps, moves, resizes, swaps,
 workspace switches, layout changes, manual settles), thrash (3 focus changes
