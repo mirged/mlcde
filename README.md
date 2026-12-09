@@ -424,7 +424,12 @@ timestamps, levels and a subsystem per line (`wm`, `x11`, `lua`, `compositor`,
 (three are kept, and big files rotate). Only warnings and errors go to stderr,
 which gdm puts in the journal.
 
-If mlcde crashes (a panic, or a signal such as SIGSEGV inside a GPU driver),
+A bug that panics while handling an event, timer, Lua call or `mlcde msg`
+doesn't end the session: the step is abandoned, the bar shows "internal
+error", and the panic with its backtrace goes to the log (`de.debug.panic()`
+tests this).
+
+If mlcde crashes (a panic outside the main loop, or a signal such as SIGSEGV inside a GPU driver),
 the crash, the thread it happened on and the last 2000 log lines (debug level)
 are written to `~/.local/state/mlcde/crash.log`, and the next session tells you
 in the bar. For a full backtrace, install `systemd-coredump` and run

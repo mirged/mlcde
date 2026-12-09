@@ -100,6 +100,26 @@ static CRASH_PATH: OnceLock<CString> = OnceLock::new();
 /// shouldn't overwrite it).
 static CRASHED: AtomicBool = AtomicBool::new(false);
 
+thread_local! {
+    /// Set while the main loop runs a step inside [`catch`]: a panic there is
+    /// recovered, so it is logged but doesn't write the crash report.
+    static CATCHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f`, turning a panic into an `Err` with its message (issue #5).
+/// The panic and its backtrace go to the log at error level.
+pub fn catch<R>(f: impl FnOnce() -> R) -> Result<R, String> {
+    let outer = CATCHING.replace(true);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    CATCHING.set(outer);
+    r.map_err(|e| {
+        e.downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| e.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "panic".into())
+    })
+}
+
 fn logger() -> &'static Logger {
     LOGGER.get_or_init(|| Logger {
         filters: RwLock::new(Filters { default: Level::Info, targets: vec![] }),
@@ -380,6 +400,11 @@ fn install_panic_hook() {
         let bt = std::backtrace::Backtrace::force_capture();
         let header =
             format!("mlcde {} panicked on thread '{th}': {info}\n\nbacktrace:\n{bt}", env!("CARGO_PKG_VERSION"));
+        if CATCHING.get() {
+            // Recovered by the main loop: keep the details in the log only.
+            error!("panic", "recovered: thread '{th}': {info}\nbacktrace:\n{bt}");
+            return;
+        }
         error!("panic", "thread '{th}': {info}");
         write_crash(&header);
         CRASHED.store(true, Ordering::SeqCst);

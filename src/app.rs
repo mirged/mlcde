@@ -60,6 +60,21 @@ fn report(core: &Shared, what: &str, e: mlua::Error) {
     core.borrow_mut().report_error(format!("{what}: {short}"));
 }
 
+/// Runs one step of the main loop; a panic in it is logged, shown in the bar
+/// and survived instead of ending the X session (issue #5). Unwinding
+/// releases the `RefCell` borrows the step held.
+fn guarded<R>(core: &Shared, what: &str, f: impl FnOnce() -> R) -> Option<R> {
+    match crate::log::catch(f) {
+        Ok(r) => Some(r),
+        Err(msg) => {
+            if let Ok(mut c) = core.try_borrow_mut() {
+                c.report_error(format!("internal error in {what}: {msg} (details in the log)"));
+            }
+            None
+        }
+    }
+}
+
 fn run_signal(lua: &Lua, core: &Shared, sig: Signal) {
     let _watchdog = crate::watchdog::guard();
     match sig {
@@ -194,31 +209,37 @@ fn settle(lua: &Lua, core: &Shared) -> bool {
         loop {
             let sig = core.borrow_mut().signals.pop_front();
             match sig {
-                Some(s) => run_signal(lua, core, s),
+                Some(s) => {
+                    guarded(core, "a Lua callback", || run_signal(lua, core, s));
+                }
                 None => break,
             }
         }
-        if core.borrow().dirty_grabs {
-            core.borrow_mut().regrab();
-        }
-        if core.borrow().dirty_layout {
-            arrange(lua, core);
-            arranged = true;
-        }
-        core.borrow_mut().map_pending();
+        guarded(core, "layout", || {
+            if core.borrow().dirty_grabs {
+                core.borrow_mut().regrab();
+            }
+            if core.borrow().dirty_layout {
+                arrange(lua, core);
+                arranged = true;
+            }
+            core.borrow_mut().map_pending();
+        });
         let c = core.borrow();
         if c.signals.is_empty() && !c.dirty_layout && !c.dirty_grabs {
             break;
         }
     }
-    let mut c = core.borrow_mut();
-    if c.dirty_bar {
-        c.draw_bars();
-    }
-    if c.dirty_zoom {
-        c.draw_zoom();
-    }
-    let _ = c.conn.flush();
+    guarded(core, "drawing", || {
+        let mut c = core.borrow_mut();
+        if c.dirty_bar {
+            c.draw_bars();
+        }
+        if c.dirty_zoom {
+            c.draw_zoom();
+        }
+    });
+    let _ = core.borrow().conn.flush();
     arranged
 }
 
@@ -400,20 +421,24 @@ pub fn run(config: Option<PathBuf>) -> Result<(), String> {
         loop {
             let ev = if pending.is_empty() { core.borrow().conn.poll_for_event() } else { Ok(Some(pending.remove(0))) };
             match ev {
-                Ok(Some(ev)) => core.borrow_mut().handle_event(ev),
+                Ok(Some(ev)) => {
+                    guarded(&core, "event handling", || core.borrow_mut().handle_event(ev));
+                }
                 Ok(None) => break,
                 Err(e) => return Err(format!("X connection lost: {e}")),
             }
         }
-        core.borrow_mut().fire_timers();
-        core.borrow_mut().procs_poll();
+        guarded(&core, "timers", || {
+            core.borrow_mut().fire_timers();
+            core.borrow_mut().procs_poll();
+        });
 
         // 2. Lua work, layout, drawing
         let arranged = settle(&lua, &core);
         if !core.borrow().running {
             break;
         }
-        core.borrow_mut().comp_update();
+        guarded(&core, "the compositor", || core.borrow_mut().comp_update());
         if arranged {
             // Drop EnterNotify events caused by our own window moves.
             let c = core.borrow();
@@ -458,10 +483,10 @@ pub fn run(config: Option<PathBuf>) -> Result<(), String> {
             .collect();
         poll_fds(&mut fds, timeout);
         if fds[2..2 + n_ipc].iter().any(|f| f.revents != 0) || ipc.deadline().is_some() {
-            ipc.handle(&lua, &core);
+            guarded(&core, "IPC", || ipc.handle(&lua, &core));
         }
         if fds[1].revents & libc::POLLIN != 0 {
-            core.borrow_mut().shots_finish();
+            guarded(&core, "screenshots", || core.borrow_mut().shots_finish());
         }
     }
 

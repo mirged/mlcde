@@ -625,7 +625,7 @@ impl Core {
 
         // Drop extra monitors.
         while self.monitors.len() > rects.len() {
-            let m = self.monitors.pop().unwrap();
+            let Some(m) = self.monitors.pop() else { break };
             let _ = self.conn.destroy_window(m.bar);
         }
         for (i, r) in rects.into_iter().enumerate() {
@@ -1227,7 +1227,7 @@ impl Core {
         self.focused = win;
         match win {
             Some(w) => {
-                let c = self.clients.get_mut(&w).unwrap();
+                let Some(c) = self.clients.get_mut(&w) else { return };
                 c.urgent = false;
                 let (ws, never, take) = (c.ws, c.never_focus, c.take_focus);
                 if self.tectonic() {
@@ -1258,7 +1258,7 @@ impl Core {
                     AtomEnum::WINDOW,
                     &[w],
                 );
-                if self.clients[&w].floating {
+                if self.clients.get(&w).is_some_and(|c| c.floating) {
                     let _ = self.conn.configure_window(w, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
                 }
             }
@@ -1310,7 +1310,7 @@ impl Core {
 
     pub fn swap_step(&mut self, delta: i32) {
         let Some(f) = self.focused else { return };
-        let ws = self.clients[&f].ws;
+        let Some(ws) = self.clients.get(&f).map(|c| c.ws) else { return };
         let list = &mut self.workspaces[ws].clients;
         let Some(i) = list.iter().position(|&w| w == f) else { return };
         let n = list.len() as i32;
@@ -1323,13 +1323,13 @@ impl Core {
     /// Swaps the focused client with the master, or the master with the next one.
     pub fn zoom(&mut self) {
         let Some(f) = self.focused else { return };
-        let ws = self.clients[&f].ws;
+        let Some(ws) = self.clients.get(&f).map(|c| c.ws) else { return };
         let tiled = self.tiled_clients(ws);
         let Some(&master) = tiled.first() else { return };
         let target = if master == f { tiled.get(1).copied() } else { Some(f) };
         let Some(t) = target else { return };
         let list = &mut self.workspaces[ws].clients;
-        let ti = list.iter().position(|&w| w == t).unwrap();
+        let Some(ti) = list.iter().position(|&w| w == t) else { return };
         list.remove(ti);
         list.insert(0, t);
         self.telemetry.tax("swap");
@@ -1393,7 +1393,9 @@ impl Core {
         w.history.retain(|&x| x != win);
         self.workspaces[ws].clients.push(win);
         self.workspaces[ws].history.insert(0, win);
-        self.save_state(&self.clients[&win]);
+        if let Some(c) = self.clients.get(&win) {
+            self.save_state(c);
+        }
         if self.focused == Some(win) {
             self.focused = None;
             self.focus(None);
@@ -1515,7 +1517,8 @@ impl Core {
             let mut local_floats: Vec<Window> = if rects_none { wins.clone() } else { vec![] };
             let mut local_fulls: Vec<Window> = vec![];
             for &w in self.workspaces[ws].clients.iter().filter(|w| !wins.contains(w)) {
-                if self.clients[&w].fullscreen {
+                let Some(c) = self.clients.get(&w) else { continue };
+                if c.fullscreen {
                     local_fulls.push(w);
                 } else {
                     local_floats.push(w);
@@ -1526,7 +1529,7 @@ impl Core {
                 self.configure(w, mrect, 0);
             }
             for &w in &local_floats {
-                let fg = self.clients[&w].float_geom;
+                let Some(fg) = self.clients.get(&w).map(|c| c.float_geom) else { continue };
                 let fg = Rect::new(fg.x, fg.y, fg.w + 2 * bw as i32, fg.h + 2 * bw as i32);
                 self.configure(w, fg, bw);
             }
@@ -1537,11 +1540,9 @@ impl Core {
         let hidden: Vec<Window> =
             self.clients.values().filter(|c| self.ws_monitor(c.ws).is_none()).map(|c| c.win).collect();
         for w in hidden {
-            let c = &self.clients[&w];
-            let mut r = c.geom;
-            r.x = -(r.w + 2 * c.border as i32) - 64;
-            let _ = self.conn.configure_window(w, &ConfigureWindowAux::new().x(r.x));
-            self.clients.get_mut(&w).unwrap().geom.x = r.x;
+            let Some(c) = self.clients.get_mut(&w) else { continue };
+            c.geom.x = -(c.geom.w + 2 * c.border as i32) - 64;
+            let _ = self.conn.configure_window(w, &ConfigureWindowAux::new().x(c.geom.x));
         }
 
         // Remember where visible windows are, for the zoom view's exposé.
@@ -1549,7 +1550,7 @@ impl Core {
             self.clients.values().filter_map(|c| self.ws_monitor(c.ws).map(|m| (c.win, m))).collect();
         for (w, m) in visible {
             let mr = self.monitors[m].rect;
-            let c = self.clients.get_mut(&w).unwrap();
+            let Some(c) = self.clients.get_mut(&w) else { continue };
             let b = 2 * c.border as i32;
             if !c.fullscreen {
                 c.shown = Some(Rect::new(c.geom.x - mr.x, c.geom.y - mr.y, c.geom.w + b, c.geom.h + b));
@@ -2041,12 +2042,13 @@ impl Core {
             DragKind::Pan => {}
         }
         let win = d.win;
-        if let Some(c) = self.clients.get_mut(&win) {
-            c.float_geom = g;
-        }
+        let Some(c) = self.clients.get_mut(&win) else { return };
+        c.float_geom = g;
         let bw = self.cfg.border_width;
         self.configure(win, Rect::new(g.x, g.y, g.w + 2 * bw as i32, g.h + 2 * bw as i32), bw);
-        self.save_state(&self.clients[&win]);
+        if let Some(c) = self.clients.get(&win) {
+            self.save_state(c);
+        }
     }
 
     fn on_property(&mut self, e: PropertyNotifyEvent) {
@@ -2071,7 +2073,8 @@ impl Core {
         let a = &self.atoms;
         if e.atom == a._NET_WM_NAME || e.atom == u32::from(AtomEnum::WM_NAME) {
             let t = self.text_prop(e.window, self.atoms.WM_NAME);
-            self.clients.get_mut(&e.window).unwrap().title = t;
+            let Some(c) = self.clients.get_mut(&e.window) else { return };
+            c.title = t;
             self.dirty_bar = true;
             self.emit("title", vec![Arg::Client(e.window)]);
         } else if e.atom == a.WM_HINTS {
@@ -2079,7 +2082,7 @@ impl Core {
             let urgent = !wmh.is_empty() && wmh[0] & 256 != 0;
             let never = wmh.len() >= 2 && wmh[0] & 1 != 0 && wmh[1] == 0;
             let focused = self.focused == Some(e.window);
-            let c = self.clients.get_mut(&e.window).unwrap();
+            let Some(c) = self.clients.get_mut(&e.window) else { return };
             c.never_focus = never;
             if urgent && !focused && !c.urgent {
                 c.urgent = true;

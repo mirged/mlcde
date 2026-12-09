@@ -18,5 +18,5 @@ x11rb = { version = "0.14.0", features = ["randr", "composite", "render", "xinpu
 opt-level = 3
 lto = true
 codegen-units = 1
-panic = "abort"
+# Panics unwind so the main loop can catch them and keep the session (#5).
 strip = true

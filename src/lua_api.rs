@@ -193,7 +193,7 @@ impl UserData for LuaClient {
                     c.set_world_rect(w, r, true);
                     return;
                 }
-                let cl = c.clients.get_mut(&w).unwrap();
+                let Some(cl) = c.clients.get_mut(&w) else { return };
                 cl.floating = true;
                 let g = &mut cl.float_geom;
                 g.x = x.unwrap_or(g.x);
@@ -215,7 +215,8 @@ impl UserData for LuaClient {
                 }
                 let mi = c.monitor_for_rect(&c.clients[&w].float_geom);
                 let a = c.work_area(mi);
-                let g = &mut c.clients.get_mut(&w).unwrap().float_geom;
+                let Some(cl) = c.clients.get_mut(&w) else { return };
+                let g = &mut cl.float_geom;
                 g.x = a.x + (a.w - g.w) / 2;
                 g.y = a.y + (a.h - g.h) / 2;
                 c.dirty_layout = true;
@@ -1346,6 +1347,14 @@ pub fn install(lua: &Lua, core: &Shared, is_restart: bool) -> mlua::Result<()> {
         })?,
     )?;
     de.set("util", util)?;
+
+    // --- debugging
+    let debug = lua.create_table()?;
+    // Exercises panic recovery (#5): the session must survive this.
+    debug.set("panic", lua.create_function(|_, msg: Option<String>| -> mlua::Result<()> {
+        panic!("de.debug.panic: {}", msg.unwrap_or_else(|| "test".into()))
+    })?)?;
+    de.set("debug", debug)?;
 
     lua.globals().set("de", de)?;
     Ok(())

@@ -152,7 +152,8 @@ impl Ipc {
             let out = match result {
                 Ok(()) => match std::str::from_utf8(&c.buf) {
                     Ok(code) => {
-                        let out = crate::app::eval_lua(lua, code);
+                        let out = crate::log::catch(|| crate::app::eval_lua(lua, code))
+                            .unwrap_or_else(|msg| format!("error: internal error: {msg} (details in the log)"));
                         // make the effects of the command visible immediately
                         core.borrow_mut().dirty_bar = true;
                         out

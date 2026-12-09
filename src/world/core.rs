@@ -136,7 +136,7 @@ impl Core {
                 })
                 .unwrap_or(centered)
         };
-        let c = self.clients.get_mut(&win).unwrap();
+        let Some(c) = self.clients.get_mut(&win) else { return };
         c.world = rect;
         c.slide = None;
         if Self::is_solid(c) {
@@ -175,7 +175,7 @@ impl Core {
         let dur = self.anim_dur();
         let mut moved = 0;
         for p in plates {
-            let c = self.clients.get_mut(&p.id).unwrap();
+            let Some(c) = self.clients.get_mut(&p.id) else { continue };
             if c.world == p.rect {
                 continue;
             }
@@ -676,7 +676,7 @@ impl Core {
             let mut later = vec![];
             for (w, k) in origin {
                 let visible = shown.iter().any(|&(ws, _)| ws == k);
-                let c = self.clients.get_mut(&w).unwrap();
+                let Some(c) = self.clients.get_mut(&w) else { continue };
                 c.ws = 0;
                 c.slide = None;
                 if visible && !c.pinned {
