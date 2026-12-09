@@ -286,8 +286,8 @@ pub struct Picker {
     cur: (i32, i32),
     /// Everything drawn last frame, so it can be cleared back to the dim image.
     drawn: Option<Rect>,
-    /// Still trying to grab the keyboard and pointer (a key binding or a game
-    /// may hold them for a moment) until this deadline; None once grabbed.
+    /// Still trying to grab the pointer (a key binding or a game may hold it
+    /// for a moment) until this deadline; None once grabbed or given up.
     grab_until: Option<Instant>,
 }
 
@@ -736,9 +736,13 @@ impl Core {
             drawn: None,
             grab_until: Some(Instant::now() + GRAB_WAIT),
         });
-        // A key binding (or a game) may hold the keyboard/pointer for a moment:
-        // if the first try fails, the main loop retries every GRAB_RETRY
-        // without blocking (see `picker_retry_grab`).
+        // The keyboard isn't grabbed (#32): the focused window, often a
+        // fullscreen game that minimises when it loses focus, keeps it. Only the
+        // picker's keys are taken, with passive grabs on the root.
+        self.picker_grab_keys();
+        // A key binding (or a game) may hold the pointer for a moment: if the
+        // first try fails, the main loop retries every GRAB_RETRY without
+        // blocking (see `picker_retry_grab`).
         self.picker_try_grab();
         self.draw_picker();
         Ok(())
@@ -760,11 +764,21 @@ impl Core {
         let _ = self.conn.render_free_picture(pic);
     }
 
-    /// One attempt at the picker's keyboard + pointer grabs.
+    /// Escape, Return, KP_Enter and space, with any modifiers, while the
+    /// picker is open. Grabbing with AnyModifier replaces the WM's own grabs on
+    /// those keys (e.g. Mod+Return), so `close_picker` restores the bindings.
+    fn picker_grab_keys(&self) {
+        for sym in [0xff1b, 0xff0d, 0xff8d, 0x20] {
+            for code in self.keymap.keycodes_for(sym) {
+                let _ = self.conn.grab_key(true, self.root, ModMask::ANY, code, GrabMode::ASYNC, GrabMode::ASYNC);
+            }
+        }
+    }
+
+    /// One attempt at the picker's pointer grab.
     fn picker_try_grab(&mut self) -> bool {
         let Some(p) = self.picker.as_ref() else { return false };
         let (win, cursor) = (p.win, p.cursor);
-        let k = self.conn.grab_keyboard(true, win, CURRENT_TIME, GrabMode::ASYNC, GrabMode::ASYNC);
         let pg = self.conn.grab_pointer(
             false,
             win,
@@ -775,17 +789,13 @@ impl Core {
             cursor,
             CURRENT_TIME,
         );
-        let ok = |r: Option<GrabStatus>| r == Some(GrabStatus::SUCCESS);
-        let ks = k.ok().and_then(|c| c.reply().ok()).map(|r| r.status);
         let ps = pg.ok().and_then(|c| c.reply().ok()).map(|r| r.status);
-        if ok(ks) && ok(ps) {
+        if ps == Some(GrabStatus::SUCCESS) {
             if let Some(p) = self.picker.as_mut() {
                 p.grab_until = None;
             }
             return true;
         }
-        let _ = self.conn.ungrab_keyboard(CURRENT_TIME);
-        let _ = self.conn.ungrab_pointer(CURRENT_TIME);
         false
     }
 
@@ -801,8 +811,11 @@ impl Core {
             return;
         }
         if Instant::now() >= until {
-            self.close_picker();
-            self.report_error("screenshot: couldn't grab the keyboard and pointer (another program holds them)");
+            // e.g. a game confining the mouse: keep the picker, keyboard only
+            if let Some(p) = self.picker.as_mut() {
+                p.grab_until = None;
+            }
+            self.notice("screenshot: another program holds the mouse; Enter takes what's under it, Esc cancels");
         }
     }
 
@@ -981,7 +994,9 @@ impl Core {
     pub fn close_picker(&mut self) {
         let Some(p) = self.picker.take() else { return };
         let _ = self.conn.ungrab_pointer(CURRENT_TIME);
-        let _ = self.conn.ungrab_keyboard(CURRENT_TIME);
+        // drop the picker's key grabs and put the WM's bindings back
+        let _ = self.conn.ungrab_key(0, self.root, ModMask::ANY);
+        self.dirty_grabs = true;
         let _ = self.conn.destroy_window(p.win);
         let _ = self.conn.free_pixmap(p.bright);
         let _ = self.conn.free_pixmap(p.dim);

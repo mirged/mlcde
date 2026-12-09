@@ -310,7 +310,11 @@ Esc or right click cancels. The image is saved as a PNG to
 (mlcde itself owns the clipboard, so no helper has to keep running).
 
 Freezing and dimming happen inside the X server, so the picker opens at once
-even while a game keeps the GPU busy. Only the chosen area is read back, and the
+even while a game keeps the GPU busy. The picker doesn't take the keyboard:
+the focused window (say a fullscreen game that minimises when it loses focus)
+keeps it, and only Esc, Enter and space are intercepted. If a game holds the
+mouse, the picker still works from the keyboard (Enter takes the window
+under the pointer, or the monitor). Only the chosen area is read back, and the
 PNG is encoded and written on a background thread: `de.screenshot` returns the
 path straight away, and the `screenshot` hook fires once the file exists
 (`mlcde screenshot` waits for it before printing the path). Pixels are read
