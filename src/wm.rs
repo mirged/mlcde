@@ -341,6 +341,7 @@ pub struct Core {
     /// A window capture waiting for the window to repaint (#31, #33).
     pub winshot: Option<crate::shot::WinShot>,
     pub shot_delayed: Option<crate::shot::Delayed>,
+    pub comp_sup: crate::comp_proc::Supervisor,
     pub damage_ready: std::cell::Cell<bool>,
     /// Clipboard contents mlcde serves (screenshots).
     pub clip: crate::shot::Clip,
@@ -561,6 +562,7 @@ impl Core {
             dirty_zoom: false,
             winshot: None,
             shot_delayed: None,
+            comp_sup: Default::default(),
             damage_ready: Default::default(),
             picker: None,
             procs: Default::default(),
@@ -2073,6 +2075,7 @@ impl Core {
             .chain(self.notify_deadline())
             .chain(self.winshot_deadline())
             .chain(self.shot_delay_deadline())
+            .chain(self.comp_deadline())
             .min()?;
         Some(t.saturating_duration_since(Instant::now()))
     }

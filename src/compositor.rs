@@ -1050,13 +1050,14 @@ fn run_thread(
 /// Compositor state kept by the WM across start/stop/suspend.
 #[derive(Default)]
 pub struct State {
-    pub active: Option<Handle>,
+    /// The compositor's process (#38): see `comp_proc`.
+    pub active: Option<crate::comp_proc::Child>,
     /// Stopped because a fullscreen window covers the screen.
     pub suspended: bool,
     /// The last start error (logged once per configuration).
     pub error: Option<String>,
     /// Options (and desktop colour) the running compositor was started with.
-    started_with: Option<(Options, u32)>,
+    pub started_with: Option<(Options, u32)>,
 }
 
 impl Core {
@@ -1071,6 +1072,7 @@ impl Core {
         let opts = self.comp_options();
         let bg = self.cfg.background.unwrap_or(0);
         let key = (opts.clone(), bg);
+        let may_start = self.comp_supervise();
         // config changed under a running compositor: restart it
         if self.comp.active.is_some() && (!want || self.comp.started_with.as_ref() != Some(&key)) {
             self.comp_stop();
@@ -1078,6 +1080,7 @@ impl Core {
         }
         if !want {
             self.comp.error = None;
+            self.comp_sup.reset();
             return;
         }
         // fullscreen: suspend while a window covers a whole monitor. Checking
@@ -1103,12 +1106,12 @@ impl Core {
             self.comp.suspended = false;
             crate::log::info!("compositor", "resuming: no fullscreen window any more");
         }
-        if self.comp.error.is_some() {
-            return; // failed with this config already; don't retry every turn
+        if self.comp.error.is_some() || !may_start {
+            return; // failed with this config already, or waiting to restart after a crash
         }
-        match Handle::spawn(opts, bg) {
+        match crate::comp_proc::Child::spawn(&opts, bg, self.shots.waker()) {
             Ok(h) => {
-                crate::log::info!("compositor", "on ({})", h.renderer);
+                crate::log::info!("compositor", "starting (pid {})", h.pid);
                 self.comp.active = Some(h);
                 self.comp.started_with = Some(key);
                 self.thumbs.external_redirect = true;
@@ -1132,7 +1135,7 @@ impl Core {
     /// A short description for `de.compositor.info()`.
     pub fn comp_info(&self) -> (bool, Option<String>, u64, Option<String>) {
         match &self.comp.active {
-            Some(h) => (true, Some(h.renderer.clone()), h.frames(), None),
+            Some(h) => (true, h.renderer(), h.frames(), None),
             None => (false, None, 0, self.comp.error.clone()),
         }
     }

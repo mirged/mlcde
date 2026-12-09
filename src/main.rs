@@ -1,6 +1,7 @@
 mod app;
 mod apps;
 mod bar;
+mod comp_proc;
 mod compositor;
 mod config;
 mod dbus;
@@ -91,6 +92,11 @@ fn main() {
             "default-config" => {
                 print!("{}", app::DEFAULT_CONFIG);
                 return;
+            }
+            // internal: the GL compositor's own process (#38)
+            "compositor-child" => {
+                let rest: Vec<String> = args.collect();
+                std::process::exit(comp_proc::child_main(&rest));
             }
             "lua-stubs" => {
                 print!("{}", include_str!("../lua/types/de.lua"));

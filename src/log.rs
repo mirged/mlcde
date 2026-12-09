@@ -188,6 +188,18 @@ pub fn init(fresh: bool) {
     install_signal_handlers();
 }
 
+/// Logging for the compositor child process (#38): the same log file, but
+/// its fatal-signal report goes to `compositor-crash.log`, which the WM
+/// points at when it reports the crash.
+pub fn init_compositor_child() {
+    let dir = state_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(c) = CString::new(dir.join("compositor-crash.log").into_os_string().into_encoded_bytes()) {
+        let _ = CRASH_PATH.set(c);
+    }
+    init(false);
+}
+
 /// Where the log file is (None if it couldn't be opened).
 pub fn file_path() -> Option<PathBuf> {
     logger().sink.lock().ok()?.path.clone()

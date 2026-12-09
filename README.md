@@ -261,16 +261,22 @@ is missing (no GLX, no texture_from_pixmap, another compositor such as picom
 running) mlcde says so in the bar and carries on without one.
 `de.compositor.info()` returns `{ active, suspended, renderer, frames, error }`.
 
-The compositor runs on its own thread with its own X connections, so a
-VSync'd frame (which can block for a whole refresh, notably on NVIDIA) never
-delays input or window management. If that thread dies, the X server
-un-redirects the windows by itself. It renders on whatever GPU the X server
-runs on.
+The compositor runs in a process of its own (`mlcde-comp` in `ps`, a
+child of the WM), with its own X connections. A VSync'd frame (which can block
+for a whole refresh, notably on NVIDIA) never delays input or window
+management, and a crash in the GPU driver only stops compositing: the X
+server un-redirects the windows by itself, mlcde reports the crash (the
+child's backtrace goes to `~/.local/state/mlcde/compositor-crash.log`) and
+starts it again after 1, 2, 4, 8 s. After five crashes in ten minutes it
+stays off until you turn it off and on again. GL setup happens in the child
+too, so turning the compositor on never stalls the WM. It renders on whatever
+GPU the X server runs on.
 
-Cost: about 200 KB of binary. Memory depends on the GL driver, not on mlcde:
-expect 25–50 MB extra (proportional set size; Mesa and NVIDIA load their
-whole driver into the process), much of it library pages shared with every
-other GL program.
+Cost: about 200 KB of binary. Memory depends on the GL driver, not on mlcde,
+and is all in the child process, so `ps` or `smem` show it separately:
+expect 25–50 MB (proportional set size; Mesa and NVIDIA load their whole
+driver into the process), much of it library pages shared with every other
+GL program.
 
 **Hybrid (Intel + NVIDIA) laptops.** By default X runs on the Intel GPU. If
 your monitor hangs off the NVIDIA card (often the HDMI port), every frame is
@@ -606,7 +612,7 @@ the job summary.
 ## Not yet implemented
 
 There's no StatusNotifierItem host (run `snixembed` for apps that only do
-SNI), no compositor (run `picom`), and no Wayland support.
+SNI) and no Wayland support.
 
 ## License
 
