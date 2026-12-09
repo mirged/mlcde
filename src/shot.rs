@@ -72,6 +72,16 @@ pub struct Opts {
     pub file: Option<PathBuf>,
     pub save: bool,
     pub clipboard: bool,
+    /// Seconds to wait before capturing (#34), with a countdown in the bar.
+    pub delay: f64,
+}
+
+/// A screenshot waiting for its delay (#34).
+pub struct Delayed {
+    opts: Opts,
+    at: Instant,
+    /// The countdown last shown, in whole seconds.
+    shown: u64,
 }
 
 /// An image in 0xRRGGBB pixels.
@@ -350,6 +360,9 @@ impl Core {
         if self.picker.is_some() {
             return Err("a screenshot selection is already open".into());
         }
+        if opts.delay > 0.0 {
+            return self.screenshot_later(opts);
+        }
         let root = Rect::new(0, 0, self.screen_w, self.screen_h);
         let r = match opts.mode {
             Mode::Region => return self.open_picker(opts).map(|()| None),
@@ -369,6 +382,55 @@ impl Core {
         }
         let img = self.grab_root(r)?;
         self.deliver(img, &opts).map(Some)
+    }
+
+    /// Schedules a delayed capture. Returns where it will be saved (None for
+    /// a region: the picker opens when the delay is up).
+    fn screenshot_later(&mut self, mut opts: Opts) -> Result<Option<String>, String> {
+        if self.shot_delayed.is_some() {
+            return Err("a delayed screenshot is already waiting".into());
+        }
+        let delay = opts.delay.min(3600.0);
+        opts.delay = 0.0;
+        let what = if opts.mode == Mode::Region { None } else { Some(self.plan(&mut opts)?) };
+        self.shot_delayed = Some(Delayed { opts, at: Instant::now() + Duration::from_secs_f64(delay), shown: 0 });
+        self.shot_countdown();
+        Ok(what)
+    }
+
+    /// Updates the countdown notice and takes the screenshot when it's time.
+    pub fn shot_countdown(&mut self) {
+        let Some(d) = self.shot_delayed.as_mut() else { return };
+        let left = d.at.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            let Some(d) = self.shot_delayed.take() else { return };
+            // clear the countdown so it isn't in the picture
+            self.notice = None;
+            self.dirty_bar = true;
+            self.draw_bars();
+            let _ = self.conn.flush();
+            let file = d.opts.file.clone();
+            if let Err(e) = self.screenshot(d.opts) {
+                if let Some(p) = file {
+                    self.shots.pending.remove(&p);
+                }
+                self.report_error(format!("screenshot: {e}"));
+            }
+            return;
+        }
+        let secs = left.as_secs_f64().ceil() as u64;
+        if secs != d.shown {
+            d.shown = secs;
+            self.notice(format!("screenshot in {secs}…"));
+        }
+    }
+
+    pub fn shot_delay_deadline(&self) -> Option<Instant> {
+        let d = self.shot_delayed.as_ref()?;
+        // wake at each whole second for the countdown, and at the end
+        let left = d.at.saturating_duration_since(Instant::now());
+        let frac = Duration::from_secs_f64(left.as_secs_f64().fract());
+        Some(Instant::now() + if frac.is_zero() { left.min(Duration::from_secs(1)) } else { frac })
     }
 
     /// A fullscreen client whose window covers all of `r` (root coordinates),

@@ -331,13 +331,14 @@ to repaint; with it the capture is immediate.
 ```sh
 mlcde screenshot                    # pick a region or window
 mlcde screenshot screen -o ~/a.png  # also: window, monitor; --no-save, --no-clipboard
+mlcde screenshot window -d 3        # in 3 seconds, counting down in the bar
 ```
 
 ```lua
 de.config { screenshot = { dir = "~/Pictures/Screenshots", save = true, clipboard = true } }
 de.screenshot()                     -- region; or "screen" | "monitor" | "window"
 de.screenshot{ mode = "window", file = "/tmp/w.png", clipboard = false }  -- returns the path
-de.after(3, function() de.screenshot("screen") end)                       -- with a delay
+de.screenshot{ mode = "screen", delay = 3 }                                -- countdown, then capture
 de.on("screenshot", function(path, w, h) de.spawn(("notify-send Screenshot %q"):format(path)) end)
 ```
 

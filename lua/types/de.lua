@@ -272,6 +272,7 @@ function de.suspend() end
 ---@field file? string
 ---@field clipboard? boolean
 ---@field save? boolean
+---@field delay? number seconds to wait first, with a countdown in the bar
 
 --- Takes a screenshot; returns the path it will be written to (if saved).
 ---@param what? "region"|"screen"|"monitor"|"window"|de.ScreenshotOpts

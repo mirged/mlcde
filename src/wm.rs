@@ -340,6 +340,7 @@ pub struct Core {
     pub picker: Option<crate::shot::Picker>,
     /// A window capture waiting for the window to repaint (#31, #33).
     pub winshot: Option<crate::shot::WinShot>,
+    pub shot_delayed: Option<crate::shot::Delayed>,
     pub damage_ready: std::cell::Cell<bool>,
     /// Clipboard contents mlcde serves (screenshots).
     pub clip: crate::shot::Clip,
@@ -559,6 +560,7 @@ impl Core {
             zoom: None,
             dirty_zoom: false,
             winshot: None,
+            shot_delayed: None,
             damage_ready: Default::default(),
             picker: None,
             procs: Default::default(),
@@ -2070,6 +2072,7 @@ impl Core {
             .chain(self.procs.next_timeout().map(|d| Instant::now() + d))
             .chain(self.notify_deadline())
             .chain(self.winshot_deadline())
+            .chain(self.shot_delay_deadline())
             .min()?;
         Some(t.saturating_duration_since(Instant::now()))
     }
@@ -2088,6 +2091,7 @@ impl Core {
         self.tick_animation();
         self.notify_expire();
         self.winshot_tick();
+        self.shot_countdown();
         self.picker_retry_grab();
         let now = Instant::now();
         let mut i = 0;

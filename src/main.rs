@@ -38,7 +38,7 @@ USAGE:
     mlcde default-config       print the built-in default config
     mlcde lua-stubs            print LuaLS type stubs for the de API (editor completion)
     mlcde config-path          print where the config is looked up
-    mlcde screenshot [MODE] [-o FILE] [--no-save] [--no-clipboard]
+    mlcde screenshot [MODE] [-o FILE] [-d SECS] [--no-save] [--no-clipboard]
                                take a screenshot in the running instance; MODE is
                                region (default: drag an area or click a window),
                                window, monitor or screen
@@ -104,7 +104,17 @@ fn main() {
                 return;
             }
             "screenshot" => {
-                let code = screenshot_call(args.collect()).unwrap_or_else(|e| die(&e));
+                let args: Vec<String> = args.collect();
+                // a delayed capture takes that much longer to appear
+                let delay = args
+                    .iter()
+                    .position(|a| a == "-d" || a == "--delay")
+                    .and_then(|i| args.get(i + 1))
+                    .and_then(|d| d.parse::<f64>().ok())
+                    .filter(|d| d.is_finite() && *d > 0.0)
+                    .unwrap_or(0.0)
+                    .min(3600.0);
+                let code = screenshot_call(args).unwrap_or_else(|e| die(&e));
                 let out = ipc::request(&code).unwrap_or_else(|e| die(&e));
                 if out.starts_with("error: ") {
                     eprintln!("{out}");
@@ -114,7 +124,7 @@ fn main() {
                 // file (written atomically) so `mlcde screenshot -o f && use f` works.
                 if out.starts_with('/') {
                     let p = PathBuf::from(&out);
-                    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                    let until = std::time::Instant::now() + std::time::Duration::from_secs_f64(10.0 + delay);
                     while !p.exists() && std::time::Instant::now() < until {
                         std::thread::sleep(std::time::Duration::from_millis(10));
                     }
@@ -161,6 +171,11 @@ fn screenshot_call(args: Vec<String>) -> Result<String, String> {
                 fields.push(format!("file = {}", quote(&p.to_string_lossy())));
             }
             "--no-save" => fields.push("save = false".into()),
+            "-d" | "--delay" => {
+                let d = it.next().ok_or("screenshot: --delay needs seconds")?;
+                let secs: f64 = d.parse().map_err(|_| format!("screenshot: --delay: '{d}' isn't a number"))?;
+                fields.push(format!("delay = {secs}"));
+            }
             "--no-clipboard" => fields.push("clipboard = false".into()),
             "--clipboard" => fields.push("clipboard = true".into()),
             m if !m.starts_with('-') => fields.push(format!("mode = {}", quote(m))),

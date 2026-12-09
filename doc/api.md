@@ -308,8 +308,9 @@ end)
 ## Screenshots
 
 `de.screenshot(what?)` where `what` is `"region"` (default), `"screen"`,
-`"monitor"`, `"window"`, or `{ mode=, file=, clipboard=, save= }`; returns
-the path. Options: `de.config{ screenshot = { dir=, save=, clipboard= } }`.
+`"monitor"`, `"window"`, or `{ mode=, file=, clipboard=, save=, delay= }`;
+returns the path. `delay` (seconds) counts down in the bar first; for a region
+the picker opens when it's up. Options: `de.config{ screenshot = { dir=, save=, clipboard= } }`.
 
 ```lua
 de.on("screenshot", function(path) de.spawn(("notify-send Saved %q"):format(path)) end)

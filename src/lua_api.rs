@@ -983,6 +983,7 @@ pub fn install(lua: &Lua, core: &Shared, is_restart: bool) -> mlua::Result<()> {
                 file: None,
                 save: cfg.save,
                 clipboard: cfg.clipboard,
+                delay: 0.0,
             };
             let mode =
                 |s: &str| crate::shot::Mode::parse(s).ok_or_else(|| rt(format!("screenshot: unknown mode '{s}'")));
@@ -1002,6 +1003,9 @@ pub fn install(lua: &Lua, core: &Shared, is_restart: bool) -> mlua::Result<()> {
                     }
                     if let Some(b) = t.get::<Option<bool>>("clipboard")? {
                         opts.clipboard = b;
+                    }
+                    if let Some(d) = t.get::<Option<f64>>("delay")? {
+                        opts.delay = if d.is_finite() { d.max(0.0) } else { 0.0 };
                     }
                 }
                 _ => return Err(rt("screenshot: expected nil, a mode string or an options table")),
