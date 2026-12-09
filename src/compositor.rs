@@ -184,6 +184,11 @@ pub struct Compositor {
     pub dirty: bool,
     pub renderer: String,
     pub frames: u64,
+    /// The desktop picture (`_XROOTPMAP_ID`, set by mlcde's wallpaper or
+    /// any other setter), bound as a texture; re-read when the property changes.
+    wallpaper: Option<(Bound, i32, i32)>,
+    wallpaper_dirty: bool,
+    rootpmap_atom: Atom,
 }
 
 fn cerr(e: x11rb::errors::ConnectionError) -> String {
@@ -284,6 +289,13 @@ impl Compositor {
             dirty: true,
             renderer,
             frames: 0,
+            wallpaper: None,
+            wallpaper_dirty: true,
+            rootpmap_atom: conn
+                .intern_atom(false, b"_XROOTPMAP_ID")
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map_or(NONE, |r| r.atom),
         };
         // existing windows, bottom to top
         if let Ok(Ok(tree)) = conn.query_tree(root).map(|c| c.reply()) {
@@ -298,6 +310,7 @@ impl Compositor {
 
     /// Gives compositing back to the X server.
     pub fn stop(mut self, conn: &RustConnection) {
+        self.unbind_wallpaper();
         let wins: Vec<Window> = self.wins.keys().copied().collect();
         for w in wins {
             self.unbind(conn, w);
@@ -461,7 +474,71 @@ impl Compositor {
                     self.dirty = true;
                 }
             }
+            Event::PropertyNotify(e) if e.window == root && e.atom == self.rootpmap_atom => {
+                self.wallpaper_dirty = true;
+                self.dirty = true;
+            }
             _ => {}
+        }
+    }
+
+    /// Binds the pixmap named by `_XROOTPMAP_ID` (not ours: never freed here).
+    fn bind_wallpaper(&mut self, conn: &RustConnection) {
+        self.unbind_wallpaper();
+        let Some(pm) = conn
+            .get_property(false, self.root, self.rootpmap_atom, AtomEnum::PIXMAP, 0, 1)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| r.value32().and_then(|mut v| v.next()))
+            .filter(|&p| p != NONE)
+        else {
+            return;
+        };
+        let Some(g) = conn.get_geometry(pm).ok().and_then(|c| c.reply().ok()) else { return };
+        let Some(fmt) = self.formats.get(&g.depth).copied() else { return };
+        let attrs = [
+            GLX_TEXTURE_TARGET_EXT,
+            GLX_TEXTURE_2D_EXT,
+            GLX_TEXTURE_FORMAT_EXT,
+            if fmt.rgba { GLX_TEXTURE_FORMAT_RGBA_EXT } else { GLX_TEXTURE_FORMAT_RGB_EXT },
+            0,
+        ];
+        XERR.store(0, Ordering::Relaxed);
+        // SAFETY: valid display/config; attrs is None-terminated.
+        let glxpixmap = unsafe { (self.glx.glXCreatePixmap)(self.dpy, fmt.config, pm as c_ulong, attrs.as_ptr()) };
+        unsafe { (self.xlib.XSync)(self.dpy, 0) };
+        if glxpixmap == 0 || XERR.load(Ordering::Relaxed) != 0 {
+            return; // e.g. freed by its owner in the meantime
+        }
+        // SAFETY: the context is current on this thread.
+        let tex = unsafe {
+            let Ok(tex) = self.gl.create_texture() else {
+                (self.glx.glXDestroyPixmap)(self.dpy, glxpixmap);
+                return;
+            };
+            self.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+            for (p, v) in [
+                (glow::TEXTURE_MIN_FILTER, glow::LINEAR),
+                (glow::TEXTURE_MAG_FILTER, glow::LINEAR),
+                (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
+                (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
+            ] {
+                self.gl.tex_parameter_i32(glow::TEXTURE_2D, p, v as i32);
+            }
+            (self.bind_tex)(self.dpy, glxpixmap, GLX_FRONT_LEFT_EXT, std::ptr::null());
+            tex
+        };
+        let b = Bound { xpixmap: pm, glxpixmap, tex, y_inverted: fmt.y_inverted, rgba: fmt.rgba };
+        self.wallpaper = Some((b, g.width as i32, g.height as i32));
+    }
+
+    fn unbind_wallpaper(&mut self) {
+        let Some((b, _, _)) = self.wallpaper.take() else { return };
+        // SAFETY: our own GLX pixmap and texture; the X pixmap isn't ours.
+        unsafe {
+            (self.release_tex)(self.dpy, b.glxpixmap, GLX_FRONT_LEFT_EXT);
+            (self.glx.glXDestroyPixmap)(self.dpy, b.glxpixmap);
+            self.gl.delete_texture(b.tex);
         }
     }
 
@@ -524,6 +601,10 @@ impl Compositor {
                 let _ = conn.damage_subtract(d, NONE, NONE);
             }
         }
+        if self.wallpaper_dirty {
+            self.wallpaper_dirty = false;
+            self.bind_wallpaper(conn);
+        }
         let order = self.order.clone();
         for &w in &order {
             let Some(c) = self.wins.get(&w) else { continue };
@@ -571,6 +652,13 @@ impl Compositor {
             gl.active_texture(glow::TEXTURE0);
             gl.enable(glow::BLEND);
             gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+            if let Some((b, ww, wh)) = &self.wallpaper {
+                gl.bind_texture(glow::TEXTURE_2D, Some(b.tex));
+                gl.uniform_4_f32(p.rect.as_ref(), 0.0, 0.0, *ww as f32, *wh as f32);
+                gl.uniform_1_f32(p.flip.as_ref(), if b.y_inverted { 0.0 } else { 1.0 });
+                gl.uniform_1_f32(p.opaque.as_ref(), 1.0);
+                gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            }
             for w in &order {
                 let Some(c) = self.wins.get(w) else { continue };
                 let Some(b) = c.bound.as_ref().filter(|_| c.mapped) else { continue };
@@ -975,7 +1063,8 @@ fn run_thread(
         // window slips between the listing and the first event.
         conn.change_window_attributes(
             screen.root,
-            &ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_NOTIFY | EventMask::STRUCTURE_NOTIFY),
+            &ChangeWindowAttributesAux::new()
+                .event_mask(EventMask::SUBSTRUCTURE_NOTIFY | EventMask::STRUCTURE_NOTIFY | EventMask::PROPERTY_CHANGE),
         )
         .map_err(cerr)?;
         let owner = conn.generate_id().map_err(|e| e.to_string())?;

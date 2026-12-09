@@ -262,7 +262,9 @@ does a fullscreen or focused window that asks for it with
 that sets it to 2 keeps being composited even fullscreen. If anything
 is missing (no GLX, no texture_from_pixmap, another compositor such as picom
 running) mlcde says so in the bar and carries on without one.
-`de.compositor.info()` returns `{ active, suspended, renderer, frames, error }`.
+`de.compositor.info()` returns `{ active, suspended, renderer, frames, error }`. It can also be switched on, with its VSync and
+fullscreen options, in `mlcde settings appearance`. The wallpaper (or any
+`_XROOTPMAP_ID` another tool sets) is drawn under the windows.
 
 The compositor runs in a process of its own (`mlcde-comp` in `ps`, a
 child of the WM), with its own X connections. A VSync'd frame (which can block

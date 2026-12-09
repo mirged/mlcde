@@ -655,6 +655,7 @@ impl App {
         let bar = get::<Table>(&c, "bar");
         let tec = get::<Table>(&c, "tectonic");
         let zoom = get::<Table>(&c, "zoom");
+        let comp = get::<Table>(&c, "compositor");
         let n = |t: &Option<Table>, k: &str| t.as_ref().and_then(|t| get::<f64>(t, k)).unwrap_or(0.0);
         let fonts: Vec<String> = get(&c, "font").unwrap_or_default();
         let mut rows = vec![
@@ -730,6 +731,20 @@ impl App {
                 "Zoom animation",
                 Ctl::Slider { v: n(&zoom, "animation_ms"), min: 0.0, max: 500.0, step: 10.0, unit: " ms" },
             ),
+        ]);
+        // #27 step 10: the GL compositor (experimental, off by default)
+        let flag = |k: &str, d: bool| comp.as_ref().and_then(|t| get::<bool>(t, k)).unwrap_or(d);
+        let on = comp.as_ref().and_then(|t| get::<String>(t, "backend")).as_deref() == Some("gl");
+        rows.extend([
+            Row::heading("Compositor (experimental)"),
+            Row::new("ap.comp", "OpenGL compositor", Ctl::Toggle(on)),
+            Row::new("ap.comp.vsync", "VSync", Ctl::Toggle(flag("vsync", true))),
+            Row::new(
+                "ap.comp.unredirect",
+                "Step aside for fullscreen windows",
+                Ctl::Toggle(flag("unredirect_fullscreen", true)),
+            ),
+            Row::note("Tear-free output. Games and video players can still ask to bypass it."),
         ]);
         rows
     }
@@ -1028,6 +1043,11 @@ impl App {
                     }
                     ("ap.z.thumbs", Act::Toggle(b)) => format!("zoom = {{ thumbnails = {b} }}"),
                     ("ap.z.anim", Act::Set(v)) => format!("zoom = {{ animation_ms = {} }}", num(v)),
+                    ("ap.comp", Act::Toggle(b)) => {
+                        format!("compositor = {{ backend = {} }}", lit(if b { "gl" } else { "none" }))
+                    }
+                    ("ap.comp.vsync", Act::Toggle(b)) => format!("compositor = {{ vsync = {b} }}"),
+                    ("ap.comp.unredirect", Act::Toggle(b)) => format!("compositor = {{ unredirect_fullscreen = {b} }}"),
                     (c, Act::Text(s)) if c.starts_with("ap.c.") => {
                         let s = s.trim().to_string();
                         if parse_color(&s).is_err() {
