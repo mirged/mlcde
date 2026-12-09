@@ -551,6 +551,15 @@ doesn't end the session: the step is abandoned, the bar shows "internal
 error", and the panic with its backtrace goes to the log (`de.debug.panic()`
 tests this).
 
+**Responsiveness.** `mlcde stats` shows how long the WM's main-loop turns
+take (working, not waiting) and, for the slow ones, which step was slowest:
+a Lua hook or timer (with its file and line), a bar widget, an X event, IPC,
+drawing. Per minute it keeps the worst turn for the last hour, so "it was
+laggy while the game ran" can be checked afterwards: a slow step in mlcde
+shows up by name; slow turns with nothing slow inside point at the X server
+or GPU. Turns over 50 ms are also logged, and over 100 ms recorded in
+telemetry (if on) as `stall`. From Lua: `de.debug.stats()`.
+
 If mlcde crashes (a panic outside the main loop, or a signal such as SIGSEGV inside a GPU driver),
 the crash, the thread it happened on and the last 2000 log lines (debug level)
 are written to `~/.local/state/mlcde/crash.log`, and the next session tells you

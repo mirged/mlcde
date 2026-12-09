@@ -115,6 +115,12 @@ impl Telemetry {
         }
     }
 
+    /// A main-loop turn that kept the WM busy for `ms` (#42).
+    pub fn stall(&mut self, ms: u64, what: &str) {
+        let what: String = what.chars().map(|c| if c == ',' || c == '\n' { ' ' } else { c }).collect();
+        self.write("stall", 0, ms, &what);
+    }
+
     /// Writes the lines kept while `hold` was set (and any pending ones).
     pub fn flush(&mut self) {
         if self.held.is_empty() {

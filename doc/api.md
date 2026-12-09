@@ -389,6 +389,13 @@ it on with `de.config{ compositor = { backend = "gl" } }`.
 levels at runtime; `de.log.tail(n)` returns the last lines; `de.log.file()`
 the path. `de.debug.panic()` panics inside the WM to test that it recovers.
 
+`de.debug.stats()` measures responsiveness: `{ turns, busy_ms, uptime,
+histogram, worst, minutes, slow }`, where a stall is `{ ms, what, step_ms, ago }`
+and `what` names the slowest step of the turn (`hook focus`, `widget clock`,
+`Lua function at init.lua:40`, `X ConfigureRequest`, `IPC`, `drawing`, …).
+`minutes` holds the worst turn of each of the last 60 minutes. `stats_text()`
+is the same as a report (`mlcde stats`), `stats_reset()` starts over.
+
 ## de.util
 
 | Function | |

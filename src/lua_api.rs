@@ -1496,6 +1496,60 @@ pub fn install(lua: &Lua, core: &Shared, is_restart: bool) -> mlua::Result<()> {
             panic!("de.debug.panic: {}", msg.unwrap_or_else(|| "test".into()))
         })?,
     )?;
+    // Main-loop latency (#42): de.debug.stats() / stats_text() / stats_reset()
+    debug.set(
+        "stats",
+        lua.create_function(|lua, ()| {
+            let p = crate::latency::snapshot();
+            let now = std::time::Instant::now();
+            let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+            let t = lua.create_table()?;
+            t.set("turns", p.turns)?;
+            t.set("busy_ms", ms(p.busy))?;
+            t.set("uptime", now.duration_since(p.since).as_secs_f64())?;
+            let hist = lua.create_table()?;
+            for (i, n) in p.hist.iter().enumerate() {
+                hist.set(crate::latency::bucket_name(i), *n)?;
+            }
+            t.set("histogram", hist)?;
+            let slow = |s: &crate::latency::Slow| -> mlua::Result<Table> {
+                let r = lua.create_table()?;
+                r.set("ms", ms(s.took))?;
+                r.set("what", s.what.as_str())?;
+                r.set("step_ms", ms(s.step))?;
+                r.set("ago", now.duration_since(s.at).as_secs_f64())?;
+                Ok(r)
+            };
+            if let Some(w) = &p.worst {
+                t.set("worst", slow(w)?)?;
+            }
+            let mins = lua.create_table()?;
+            for m in p.minutes.iter().rev() {
+                let r = lua.create_table()?;
+                r.set("ago", now.duration_since(m.start).as_secs_f64())?;
+                r.set("turns", m.turns)?;
+                r.set("busy_ms", ms(m.busy))?;
+                r.set("worst_ms", ms(m.worst))?;
+                r.set("what", m.what.as_str())?;
+                mins.push(r)?;
+            }
+            t.set("minutes", mins)?;
+            let recent = lua.create_table()?;
+            for s in p.recent.iter().rev() {
+                recent.push(slow(s)?)?;
+            }
+            t.set("slow", recent)?;
+            Ok(t)
+        })?,
+    )?;
+    debug.set("stats_text", lua.create_function(|_, ()| Ok(crate::latency::report()))?)?;
+    debug.set(
+        "stats_reset",
+        lua.create_function(|_, ()| {
+            crate::latency::reset();
+            Ok(())
+        })?,
+    )?;
     de.set("debug", debug)?;
 
     lua.globals().set("de", de)?;

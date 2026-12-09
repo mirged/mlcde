@@ -769,6 +769,39 @@ de.debug = {}
 --- Panics inside the WM, to test crash recovery.
 function de.debug.panic() end
 
+---@class de.Stall
+---@field ms number how long the turn kept the WM busy
+---@field what string its slowest step, e.g. "hook focus", "widget clock", "X ConfigureRequest"
+---@field step_ms number how long that step took
+---@field ago number seconds
+
+---@class de.StatsMinute
+---@field ago number seconds since the minute started
+---@field turns integer
+---@field busy_ms number
+---@field worst_ms number
+---@field what string
+
+---@class de.Stats
+---@field turns integer main-loop turns since start (or the last reset)
+---@field busy_ms number time spent working (not waiting)
+---@field uptime number seconds
+---@field histogram table<string, integer> turns per duration bucket
+---@field worst de.Stall?
+---@field minutes de.StatsMinute[] newest first, up to an hour
+---@field slow de.Stall[] the last turns over 50 ms, newest first
+
+--- Main-loop latency: how long turns take and what made them slow.
+---@return de.Stats
+function de.debug.stats() end
+
+--- The same as a readable report (what `mlcde stats` prints).
+---@return string
+function de.debug.stats_text() end
+
+--- Starts the latency numbers over.
+function de.debug.stats_reset() end
+
 ------------------------------------------------------------------------
 -- Utilities
 

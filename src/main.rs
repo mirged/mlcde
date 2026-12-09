@@ -10,6 +10,7 @@ mod gamemode;
 mod input;
 mod ipc;
 mod keys;
+mod latency;
 mod layout;
 mod log;
 mod lua_api;
@@ -46,6 +47,7 @@ USAGE:
                                window, monitor or screen
     mlcde settings [PANEL]     open the settings window (sound, mouse, monitors,
                                keyboard, appearance, power)
+    mlcde stats                main-loop latency of the running instance
     mlcde telemetry-report [FILE]
                                compare classic vs tectonic mode from the telemetry log
 
@@ -98,6 +100,14 @@ fn main() {
             "compositor-child" => {
                 let rest: Vec<String> = args.collect();
                 std::process::exit(comp_proc::child_main(&rest));
+            }
+            "stats" => {
+                match ipc::request("return de.debug.stats_text()") {
+                    Ok(out) if out.starts_with("error: ") => die(&out),
+                    Ok(out) => print!("{out}"),
+                    Err(e) => die(&e),
+                }
+                return;
             }
             "lua-stubs" => {
                 print!("{}", include_str!("../lua/types/de.lua"));
