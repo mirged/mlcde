@@ -118,6 +118,13 @@ fn run_signal(lua: &Lua, core: &Shared, sig: Signal) {
     let _watchdog = crate::watchdog::guard();
     match sig {
         Signal::Hook(name, args) => {
+            // Hooks are queued: a window can be unmanaged before its hook runs
+            // (a popup that closes at once). Its handlers would get `nil` in
+            // place of the client, so the event is dropped instead.
+            let gone = |a: &Arg| matches!(a, Arg::Client(w) if !core.borrow().clients.contains_key(w));
+            if args.iter().any(gone) {
+                return;
+            }
             let fns: Vec<Function> = core.borrow().hooks.get(name).cloned().unwrap_or_default();
             for f in fns {
                 let r = args_to_lua(lua, core, args.clone()).and_then(|a| f.call::<()>(a));
