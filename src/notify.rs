@@ -23,7 +23,7 @@ use x11rb::protocol::xproto::{
 };
 
 use crate::dbus::{self, Message, Writer};
-use crate::draw::Canvas;
+use crate::draw::{Canvas, mix};
 use crate::wm::{Arg, Core};
 
 const NAME: &str = "org.freedesktop.Notifications";
@@ -86,13 +86,23 @@ pub struct State {
 pub fn plain(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut in_tag = false;
-    for c in s.chars() {
-        match c {
-            '<' => in_tag = true,
-            '>' if in_tag => in_tag = false,
-            c if !in_tag => out.push(c),
-            _ => {}
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_tag {
+            if c == '>' {
+                in_tag = false;
+            }
+            continue;
         }
+        if c == '<' {
+            // Only a leading letter or '/' starts a markup tag; a bare '<'
+            // (as in "1 < 2") is kept as text.
+            if chars.peek().map(|&n| n.is_alphabetic() || n == '/').unwrap_or(false) {
+                in_tag = true;
+                continue;
+            }
+        }
+        out.push(c);
     }
     out.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
 }
@@ -418,7 +428,7 @@ impl Core {
         let c = self.cfg.colors.clone();
         for i in 0..self.notes.popups.len() {
             let note = self.notes.popups[i].note.clone();
-            let lines = self.notify_lines(&note, w - 2 * PAD);
+            let lines = self.notify_lines(&note, w - 2 * PAD - 6);
             let h = lines.len() as i32 * line_h + 2 * PAD - 2;
             let top = if bottom { y - h } else { y };
             let p = &mut self.notes.popups[i];
@@ -455,10 +465,18 @@ impl Core {
                 _ => c.accent_bg,
             };
             let mut canvas = Canvas::new(w as usize, h as usize, c.menu_bg);
-            canvas.outline(0, 0, w, h, 2, border);
+            // rounded card with a soft gradient, a glowing accent stripe and a
+            // faint inner border and highlight
+            let card_bot = mix(c.menu_bg, 0x000000, 0.08);
+            canvas.round_rect_v(0, 0, w, h, 12, mix(c.menu_bg, 0xffffff, 0.10), card_bot);
+            let stripe_h = (h - 20).max(8);
+            canvas.round_glow(5, 10, 8, stripe_h + 4, 4, border, 70, 8.0);
+            canvas.round_outline(0, 0, w, h, 12, 1, mix(card_bot, border, 0.55));
+            canvas.round_rect_alpha(14, 1, w - 28, 1, 0, 0xffffff, 26);
+            canvas.round_rect_v(7, 10, 4, stripe_h, 2, mix(border, 0xffffff, 0.35), border);
             for (k, (text, bold)) in lines.iter().enumerate() {
-                let fg = if *bold { border } else { c.menu_fg };
-                canvas.text_at(&mut self.font, PAD, PAD + k as i32 * line_h, text, fg);
+                let fg = if *bold { mix(border, 0xffffff, 0.20) } else { c.menu_fg };
+                canvas.text_at(&mut self.font, PAD + 6, PAD + k as i32 * line_h, text, fg);
             }
             canvas.put(&self.conn, win, self.gc, self.depth);
             y = if bottom { top - GAP } else { top + h + GAP };

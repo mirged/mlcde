@@ -423,7 +423,7 @@ impl Config {
                         v => Some(color(v).map_err(err)?),
                     }
                 }
-                "wallpaper" => self.wallpaper = parse_wallpaper(v).map_err(err)?,
+                "wallpaper" => self.wallpaper = parse_wallpaper(v, &self.wallpaper).map_err(err)?,
                 "idle" => {
                     self.apply_idle(&table(v).map_err(err)?)?;
                     ch.idle = true;
@@ -719,13 +719,16 @@ impl Config {
 }
 
 /// `wallpaper = "~/wall.png"`, `wallpaper = { path, mode, color }`, or
-/// `false`/`nil` for none.
-fn parse_wallpaper(v: Value) -> mlua::Result<Wallpaper> {
-    let mut w = Wallpaper::default();
+/// `false`/`nil` for none. A path or a table updates only the fields it gives,
+/// keeping the rest of the current wallpaper (path, mode, colour).
+fn parse_wallpaper(v: Value, current: &Wallpaper) -> mlua::Result<Wallpaper> {
     match v {
-        Value::Nil | Value::Boolean(false) => {}
-        Value::String(s) => w.path = Some(s.to_str()?.to_string()).filter(|p| !p.is_empty()),
+        Value::Nil | Value::Boolean(false) => Ok(Wallpaper::default()),
+        Value::String(s) => {
+            Ok(Wallpaper { path: Some(s.to_str()?.to_string()).filter(|p| !p.is_empty()), ..current.clone() })
+        }
         Value::Table(t) => {
+            let mut w = current.clone();
             for pair in t.pairs::<String, Value>() {
                 let (k, v) = pair?;
                 match k.as_str() {
@@ -735,10 +738,10 @@ fn parse_wallpaper(v: Value) -> mlua::Result<Wallpaper> {
                     _ => return Err(mlua::Error::runtime(format!("unknown wallpaper option '{k}'"))),
                 }
             }
+            Ok(w)
         }
-        _ => return Err(mlua::Error::runtime("expected a path or a table")),
+        _ => Err(mlua::Error::runtime("expected a path or a table")),
     }
-    Ok(w)
 }
 
 /// `outputs = { ["HDMI-1-0"] = { mode = "auto" | "2560x1440", rate = 240,

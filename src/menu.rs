@@ -6,7 +6,7 @@ use x11rb::CURRENT_TIME;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::*;
 
-use crate::draw::Canvas;
+use crate::draw::{Canvas, mix};
 use crate::keys;
 use crate::wm::{Arg, Core, Signal};
 
@@ -217,20 +217,33 @@ impl Core {
         let c = self.cfg.colors.clone();
         let pad = self.cfg.bar.padding.max(4);
         let mut canvas = Canvas::new(r.w as usize, h as usize, c.menu_bg);
+        canvas.round_rect_v(0, 0, r.w, h, 0, mix(c.menu_bg, 0xffffff, 0.055), mix(c.menu_bg, 0x000000, 0.14));
+        canvas.fill(0, h - 1, r.w, 1, mix(c.menu_bg, 0xffffff, 0.09));
         let font = &mut self.font;
         let m = self.menu.as_mut().unwrap();
 
+        let pill_h = (h - 8).max(4);
+        let pill_r = pill_h / 2;
         let mut x = pad;
         if !m.prompt.is_empty() {
             let pw = font.text_width(&m.prompt) + 2 * pad;
-            canvas.fill(0, 0, pw, h, c.menu_sel_bg);
+            canvas.round_glow(2, 4, pw - 4, pill_h, pill_r, c.menu_sel_bg, 55, 5.0);
+            canvas.round_rect_v(
+                2,
+                4,
+                pw - 4,
+                pill_h,
+                pill_r,
+                mix(c.menu_sel_bg, 0xffffff, 0.20),
+                mix(c.menu_sel_bg, 0x000000, 0.12),
+            );
             canvas.text(font, pad, &m.prompt, c.menu_sel_fg);
             x = pw + pad;
         }
         let input_w = (r.w / 4).max(100);
         let shown = font.truncate(&m.input, input_w - 8);
         let tw = canvas.text(font, x, &shown, c.menu_fg);
-        canvas.fill(x + tw + 1, (h - font.height) / 2, 2, font.height, c.menu_fg);
+        canvas.round_rect(x + tw + 1, (h - font.height) / 2, 2, font.height, 1, c.accent_bg);
         x += input_w;
 
         let arrow_w = font.text_width("<") + 2 * pad;
@@ -262,7 +275,16 @@ impl Core {
             }
             let text = font.truncate(&m.items[m.matches[i]], widths[i] - 2 * pad);
             if i == m.sel {
-                canvas.fill(x, 0, widths[i], h, c.menu_sel_bg);
+                canvas.round_glow(x + 2, 4, widths[i] - 4, pill_h, pill_r, c.menu_sel_bg, 55, 5.0);
+                canvas.round_rect_v(
+                    x + 2,
+                    4,
+                    widths[i] - 4,
+                    pill_h,
+                    pill_r,
+                    mix(c.menu_sel_bg, 0xffffff, 0.20),
+                    mix(c.menu_sel_bg, 0x000000, 0.12),
+                );
                 canvas.text(font, x + pad, &text, c.menu_sel_fg);
             } else {
                 canvas.text(font, x + pad, &text, c.menu_fg);

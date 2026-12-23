@@ -51,7 +51,12 @@ end
 
 function de.workspace.next(wrap)
   local n, cur = de.workspace.count(), de.workspace.current()
-  de.workspace.view(cur % n + 1)
+  local nxt = cur + 1
+  if nxt > n then
+    if wrap == false then return end
+    nxt = 1
+  end
+  de.workspace.view(nxt)
 end
 
 function de.workspace.prev()
@@ -195,7 +200,11 @@ function de.launcher(opts)
       end
       de.util.count_use(e.key)
       if e.app and e.app.terminal then
-        de.spawn(terminal .. " -e " .. e.app.exec)
+        local base = (terminal:match("([^/]+)$") or terminal)
+        local flag = "-e"
+        if base:find("gnome", 1, true) then flag = "--"
+        elseif base:find("xfce4", 1, true) or base:find("mate", 1, true) then flag = "-x" end
+        de.spawn(terminal .. " " .. flag .. " " .. e.app.exec)
       else
         de.spawn(e.app and e.app.exec or e.cmd)
       end

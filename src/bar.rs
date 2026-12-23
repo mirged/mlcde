@@ -2,7 +2,7 @@
 
 use x11rb::NONE;
 
-use crate::draw::Canvas;
+use crate::draw::{Canvas, mix};
 use crate::wm::{Arg, Core, HitTarget, Segment, Signal};
 
 struct Item {
@@ -241,6 +241,17 @@ impl Core {
         };
 
         let mut canvas = Canvas::new(w, h, colors.bar_bg);
+        // soft depth: lighter at the top, darker at the bottom, with a hairline
+        canvas.round_rect_v(
+            0,
+            0,
+            w_i,
+            h as i32,
+            0,
+            mix(colors.bar_bg, 0xffffff, 0.055),
+            mix(colors.bar_bg, 0x000000, 0.14),
+        );
+        canvas.fill(0, h as i32 - 1, w_i, 1, mix(colors.bar_bg, 0xffffff, 0.09));
         let mut hits = vec![];
         let mut tray_x = None;
         let starts = [0, center_x, right_start];
@@ -257,14 +268,22 @@ impl Core {
                         continue;
                     }
                     let content_w = iw - 2 * pad;
-                    // background of first/last segment extends into padding
                     let first_bg = it.segs.first().and_then(|s| s.bg);
-                    let last_bg = it.segs.last().and_then(|s| s.bg);
-                    if let Some(bg) = first_bg {
-                        canvas.fill(x, 0, pad, h as i32, bg);
-                    }
-                    if let Some(bg) = last_bg {
-                        canvas.fill(x + iw - pad, 0, pad, h as i32, bg);
+                    // A single background across the item becomes one round pill.
+                    let uniform_bg = first_bg.filter(|&bg| it.segs.iter().all(|s| s.bg == Some(bg)));
+                    let pill_h = (h as i32 - 8).max(4);
+                    let pill_r = pill_h / 2;
+                    if let Some(bg) = uniform_bg {
+                        canvas.round_glow(x + 2, 4, iw - 4, pill_h, pill_r, bg, 55, 5.0);
+                        canvas.round_rect_v(
+                            x + 2,
+                            4,
+                            iw - 4,
+                            pill_h,
+                            pill_r,
+                            mix(bg, 0xffffff, 0.20),
+                            mix(bg, 0x000000, 0.12),
+                        );
                     }
                     let mut tx = x + pad;
                     if it.tray {
@@ -274,15 +293,21 @@ impl Core {
                         let t = self.font.truncate(&text, content_w);
                         let tw = self.font.text_width(&t);
                         let fg = it.segs.first().and_then(|s| s.fg).unwrap_or(colors.bar_fg);
-                        if let Some(bg) = first_bg {
-                            canvas.fill(x, 0, iw, h as i32, bg);
-                        }
                         canvas.text(&mut self.font, tx + (content_w - tw).max(0) / 2, &t, fg);
                     } else {
                         for s in &it.segs {
                             let sw = self.font.text_width(&s.text);
-                            if let Some(bg) = s.bg {
-                                canvas.fill(tx, 0, sw, h as i32, bg);
+                            if let Some(bg) = s.bg.filter(|_| uniform_bg.is_none()) {
+                                canvas.round_glow(tx - 3, 4, sw + 6, pill_h, pill_r.min(10), bg, 45, 4.0);
+                                canvas.round_rect_v(
+                                    tx - 3,
+                                    4,
+                                    sw + 6,
+                                    pill_h,
+                                    pill_r.min(10),
+                                    mix(bg, 0xffffff, 0.20),
+                                    mix(bg, 0x000000, 0.12),
+                                );
                             }
                             canvas.text(&mut self.font, tx, &s.text, s.fg.unwrap_or(colors.bar_fg));
                             tx += sw;

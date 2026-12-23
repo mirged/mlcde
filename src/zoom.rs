@@ -22,7 +22,7 @@ use x11rb::connection::Connection;
 use x11rb::protocol::xproto::*;
 use x11rb::wrapper::ConnectionExt as _;
 
-use crate::draw::Canvas;
+use crate::draw::{Canvas, mix};
 use crate::keys;
 use crate::layout::Rect;
 use crate::thumbs::Thumb;
@@ -219,14 +219,6 @@ pub struct ZoomView {
 
 const GRIP: i32 = 6;
 const UNDO_DEPTH: usize = 32;
-
-fn mix(a: u32, b: u32, t: f32) -> u32 {
-    let ch = |s: u32| {
-        let (x, y) = (((a >> s) & 0xff) as f32, ((b >> s) & 0xff) as f32);
-        ((x + (y - x) * t).round() as u32) << s
-    };
-    ch(16) | ch(8) | ch(0)
-}
 
 fn moved_enough(a: (i32, i32), b: (i32, i32)) -> bool {
     (a.0 - b.0).abs() > 3 || (a.1 - b.1).abs() > 3
@@ -804,12 +796,13 @@ impl Core {
                     continue;
                 }
                 let shown = self.monitors.iter().any(|m| m.ws == k);
-                cv.fill(t.x, t.y, t.w, t.h, mix(bg, col.bar_bg, 0.6));
-                cv.outline(
+                cv.round_rect_v(t.x, t.y, t.w, t.h, 10, mix(bg, col.bar_bg, 0.45), mix(bg, col.bar_bg, 0.85));
+                cv.round_outline(
                     t.x,
                     t.y,
                     t.w,
                     t.h,
+                    10,
                     if shown { 2 } else { 1 },
                     if shown { col.accent_bg } else { col.dim_fg },
                 );
@@ -831,7 +824,14 @@ impl Core {
                 let lw = self.font.text_width(&label) + 12;
                 let lr = Rect::new(m.x, m.y - fh - 6, lw, fh + 6);
                 let here = self.world.at_bookmark == Some(n);
-                cv.fill(lr.x, lr.y, lr.w, lr.h, if here { col.accent_bg } else { mix(bg, col.dim_fg, 0.35) });
+                cv.round_rect(
+                    lr.x,
+                    lr.y,
+                    lr.w,
+                    lr.h,
+                    lr.h / 2,
+                    if here { col.accent_bg } else { mix(bg, col.dim_fg, 0.35) },
+                );
                 cv.text_at(&mut self.font, lr.x + 6, lr.y + 3, &label, if here { col.accent_fg } else { col.bar_fg });
                 hits.push((lr, Hit::District(n)));
             }
@@ -865,9 +865,9 @@ impl Core {
             } else {
                 1
             };
-            cv.outline(m.x, m.y, m.w, m.h, thick.min(m.w / 2).max(1), edge);
+            cv.round_outline(m.x, m.y, m.w, m.h, 4, thick.min(m.w / 2).max(1), edge);
             if cursor == Some(*w) {
-                cv.outline(m.x - 3, m.y - 3, m.w + 6, m.h + 6, 1, col.accent_bg);
+                cv.round_outline(m.x - 3, m.y - 3, m.w + 6, m.h + 6, 6, 1, col.accent_bg);
             }
             if m.h > fh + 8 && m.w > 40 {
                 let label = if c.title.is_empty() { c.class.clone() } else { c.title.clone() };
@@ -883,18 +883,20 @@ impl Core {
             let (cx, cy) = self.world.camera.target_i();
             for mon in &self.monitors {
                 let m = view.rect(&Rect::new(mon.rect.x + cx, mon.rect.y + cy, mon.rect.w, mon.rect.h));
-                cv.outline(m.x - 1, m.y - 1, m.w + 2, m.h + 2, 2, col.accent_bg);
+                cv.round_outline(m.x - 1, m.y - 1, m.w + 2, m.h + 2, 5, 2, col.accent_bg);
             }
         }
         if let Some((a, b)) = band {
             let r = Rect::new(a.0.min(b.0), a.1.min(b.1), (a.0 - b.0).abs(), (a.1 - b.1).abs());
             cv.shade(r.x, r.y, r.w, r.h, col.accent_bg, 50);
-            cv.outline(r.x, r.y, r.w, r.h, 1, col.accent_bg);
+            cv.round_outline(r.x, r.y, r.w, r.h, 2, 1, col.accent_bg);
         }
 
         // header
         let hh = self.header_h();
-        cv.shade(0, 0, cw, hh, col.bar_bg, 225);
+        cv.round_rect_v(0, 0, cw, hh, 0, mix(col.bar_bg, col.accent_bg, 0.10), mix(col.bar_bg, 0x000000, 0.12));
+        cv.fill(0, hh - 1, cw, 1, mix(col.bar_bg, col.accent_bg, 0.45));
+        cv.round_rect_v(10, 6, 3, fh, 1, mix(col.accent_bg, 0xffffff, 0.25), col.accent_bg);
         let n = items.len();
         let what = if classic { "exposé" } else { "zoom" };
         let mut title = format!("{what} {:.0}% · {n} windows", view.scale * 100.0);
@@ -906,8 +908,8 @@ impl Core {
         } else {
             " · drag to move (edges resize) · Shift: select · middle-click closes · drop on a district label to send · double-click: new district · Mod+z undo · Esc"
         };
-        let t = self.font.truncate(&title, cw - 24);
-        cv.text_at(&mut self.font, 12, 6, &t, col.bar_fg);
+        let t = self.font.truncate(&title, cw - 32);
+        cv.text_at(&mut self.font, 20, 6, &t, col.bar_fg);
 
         let Some(z) = self.zoom.as_mut() else { return };
         z.thumbs = thumbs;

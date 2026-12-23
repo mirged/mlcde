@@ -17,7 +17,7 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
 use crate::config::parse_color;
-use crate::draw::{Canvas, Font};
+use crate::draw::{Canvas, Font, mix};
 use crate::keys::{self, Keymap};
 use crate::layout::Rect;
 
@@ -85,14 +85,6 @@ fn lit(s: &str) -> String {
 
 fn num(v: f64) -> String {
     if v.fract() == 0.0 && v.abs() < 1e15 { format!("{}", v as i64) } else { format!("{v}") }
-}
-
-fn mix(a: u32, b: u32, t: f32) -> u32 {
-    let ch = |s: u32| {
-        let (x, y) = (((a >> s) & 0xff) as f32, ((b >> s) & 0xff) as f32);
-        ((x + (y - x) * t).round() as u32) << s
-    };
-    ch(16) | ch(8) | ch(0)
 }
 
 // ----------------------------------------------------------------------
@@ -208,6 +200,7 @@ pub struct App {
     keymap: Keymap,
     numlock: u16,
     font: Font,
+    title_font: Font,
     font_spec: (Vec<String>, f32),
     pal: Pal,
     size: (i32, i32),
@@ -231,6 +224,7 @@ pub struct App {
     pending: Option<Instant>,
     live_at: Instant,
     next_refresh: Instant,
+    next_panel: Instant,
     test_text: String,
     running: bool,
 }
@@ -246,6 +240,7 @@ pub fn run(panel: Option<String>) -> Result<(), String> {
     let lua = Lua::new();
     let state = lua.create_table().map_err(|e| e.to_string())?;
     let font = Font::load(&["sans".into(), "monospace".into()], 14.0)?;
+    let title_font = Font::load(&["sans:bold".into(), "sans".into(), "monospace".into()], 19.0)?;
     let win = conn.generate_id().map_err(|e| e.to_string())?;
     let gc = conn.generate_id().map_err(|e| e.to_string())?;
     let (w, h) = (940, 660);
@@ -316,6 +311,7 @@ pub fn run(panel: Option<String>) -> Result<(), String> {
         keymap,
         numlock: keys::MOD2,
         font,
+        title_font,
         font_spec: (vec![], 0.0),
         pal: Pal {
             bg: 0x1e1e2e,
@@ -348,6 +344,7 @@ pub fn run(panel: Option<String>) -> Result<(), String> {
         pending: None,
         live_at: Instant::now(),
         next_refresh: Instant::now() + Duration::from_secs(3),
+        next_panel: Instant::now() + Duration::from_millis(600),
         test_text: String::new(),
         running: true,
     };
@@ -436,8 +433,12 @@ impl App {
         let fonts: Vec<String> = get::<Vec<String>>(&cfg, "font").unwrap_or_default();
         let size = get::<f64>(&cfg, "font_size").unwrap_or(14.0) as f32;
         if (fonts.clone(), size) != self.font_spec {
+            let titles: Vec<String> = fonts.iter().map(|f| format!("{f}:bold")).chain(fonts.iter().cloned()).collect();
             if let Ok(f) = Font::load(&fonts, size) {
                 self.font = f;
+            }
+            if let Ok(f) = Font::load(&titles, (size + 5.0).max(18.0)) {
+                self.title_font = f;
             }
             self.font_spec = (fonts, size);
         }
@@ -1112,7 +1113,11 @@ impl App {
         let p = &self.pal;
         let (bg, fg, dim, side, accent, accent_fg, urgent, field) =
             (p.bg, p.fg, p.dim, p.side, p.accent, p.accent_fg, p.urgent, p.field);
+        let accent_top = mix(accent, 0xffffff, 0.22);
+        let accent_bot = mix(accent, 0x000000, 0.12);
         let mut cv = Canvas::new(w.max(1) as usize, h.max(1) as usize, bg);
+        // soft vertical wash across the content
+        cv.round_rect_v(0, 0, w, h, 0, mix(bg, fg, 0.045), mix(bg, 0x000000, 0.10));
         let mut hits: Vec<(Rect, Hit)> = vec![];
         let fh = self.font.height;
         let area = self.content_rect();
@@ -1121,10 +1126,12 @@ impl App {
         let x0 = area.x + 28;
         let cw = area.w - 56;
         let label_w = (cw * 2 / 5).clamp(140, 320);
-        let mut y = 24 - self.scroll;
+        let mut y = 20 - self.scroll;
         let t = PANELS[self.panel].1;
-        cv.text_at(&mut self.font, x0, y, t, fg);
-        y += fh + 22;
+        let th = self.title_font.height;
+        cv.round_rect_v(x0 - 14, y + 2, 4, (th - 4).max(4), 2, accent_top, accent);
+        cv.text_at(&mut self.title_font, x0, y, t, fg);
+        y += th + 16;
         let mut mon_area = None;
         for i in 0..self.rows.len() {
             let rh = self.row_h(&self.rows[i]);
@@ -1132,10 +1139,13 @@ impl App {
             let ty = y + (rh - fh) / 2;
             let ctl = Rect::new(x0 + label_w, y + 5, cw - label_w, rh - 10);
             let focused = self.focus == Some(i);
+            if focused {
+                cv.round_rect(x0 - 10, y + 1, cw + 20, rh - 2, 10, mix(bg, accent, 0.09));
+            }
             match &row.ctl {
                 Ctl::Heading => {
                     cv.text_at(&mut self.font, x0, y + rh - fh - 6, &row.label, accent);
-                    cv.fill(x0, y + rh - 3, cw, 1, mix(bg, dim, 0.5));
+                    cv.round_rect(x0, y + rh - 3, cw, 1, 0, mix(bg, dim, 0.5));
                 }
                 Ctl::Note => {
                     let t = self.font.truncate(&row.label, cw);
@@ -1156,30 +1166,48 @@ impl App {
                     let vw = self.font.text_width("-0.00 ms") + 12;
                     let track = Rect::new(ctl.x, ctl.y + ctl.h / 2 - 3, (ctl.w - vw).max(40), 6);
                     let k = ((v - min) / (max - min)).clamp(0.0, 1.0);
-                    cv.fill(track.x, track.y, track.w, track.h, field);
+                    cv.round_rect(track.x, track.y, track.w, track.h, 3, mix(field, 0x000000, 0.18));
                     let fillw = (track.w as f64 * k).round() as i32;
-                    cv.fill(track.x, track.y, fillw, track.h, accent);
-                    let kx = track.x + fillw - 6;
-                    cv.fill(kx, ctl.y + 2, 12, ctl.h - 4, if focused { accent } else { fg });
+                    if fillw > 0 {
+                        cv.round_glow(track.x - 2, track.y - 2, fillw + 4, track.h + 4, 4, accent, 45, 6.0);
+                        cv.round_rect_v(track.x, track.y, fillw, track.h, 3, accent_top, accent_bot);
+                    }
+                    let d = 18;
+                    let kx = track.x + fillw - d / 2;
+                    let ky = ctl.y + (ctl.h - d) / 2;
+                    if focused {
+                        cv.round_glow(kx - 2, ky - 2, d + 4, d + 4, d / 2 + 2, accent, 110, 10.0);
+                        cv.round_rect_v(kx, ky, d, d, d / 2, mix(accent, 0xffffff, 0.45), accent);
+                    } else {
+                        cv.round_rect_v(kx, ky, d, d, d / 2, mix(fg, 0xffffff, 0.35), mix(fg, 0x000000, 0.08));
+                    }
                     let text = if *step < 1.0 { format!("{v:+.2}{unit}") } else { format!("{v:.0}{unit}") };
                     cv.text_at(&mut self.font, track.x + track.w + 12, ty, &text, fg);
                     hits.push((Rect::new(track.x - 8, ctl.y, track.w + 16, ctl.h), Hit::Row(i)));
                 }
                 Ctl::Toggle(on) => {
-                    let r = Rect::new(ctl.x, ctl.y + (ctl.h - 22) / 2, 44, 22);
-                    cv.fill(r.x, r.y, r.w, r.h, if *on { accent } else { field });
-                    let kx = if *on { r.x + r.w - 19 } else { r.x + 3 };
-                    cv.fill(kx, r.y + 3, 16, 16, if *on { accent_fg } else { dim });
+                    let r = Rect::new(ctl.x, ctl.y + (ctl.h - 24) / 2, 46, 24);
+                    if *on {
+                        cv.round_glow(r.x - 2, r.y - 2, r.w + 4, r.h + 4, 14, accent, 70, 8.0);
+                        cv.round_rect_v(r.x, r.y, r.w, r.h, 12, accent_top, accent_bot);
+                    } else {
+                        cv.round_rect(r.x, r.y, r.w, r.h, 12, mix(field, 0x000000, 0.15));
+                        cv.round_outline(r.x, r.y, r.w, r.h, 12, 1, mix(field, fg, 0.18));
+                    }
+                    let d = 18;
+                    let kx = if *on { r.x + r.w - d - 3 } else { r.x + 3 };
+                    cv.round_rect_v(kx, r.y + 3, d, d, d / 2, 0xffffff, mix(0xffffff, fg, 0.18));
                     if focused {
-                        cv.outline(r.x - 3, r.y - 3, r.w + 6, r.h + 6, 1, accent);
+                        cv.round_outline(r.x - 3, r.y - 3, r.w + 6, r.h + 6, 15, 1, accent);
                     }
                     cv.text_at(&mut self.font, r.x + r.w + 12, ty, if *on { "on" } else { "off" }, dim);
                     hits.push((Rect::new(r.x, ctl.y, r.w + 60, ctl.h), Hit::Row(i)));
                 }
                 Ctl::Choice { opts, sel } => {
                     let r = Rect::new(ctl.x, ctl.y, ctl.w.min(420), ctl.h);
-                    cv.fill(r.x, r.y, r.w, r.h, field);
-                    cv.outline(r.x, r.y, r.w, r.h, 1, if focused { accent } else { mix(field, fg, 0.15) });
+                    cv.round_rect(r.x, r.y, r.w, r.h, 8, field);
+                    cv.fill(r.x + 8, r.y + 1, r.w - 16, 1, mix(field, 0xffffff, 0.08));
+                    cv.round_outline(r.x, r.y, r.w, r.h, 8, 1, if focused { accent } else { mix(field, fg, 0.15) });
                     let text = sel.and_then(|s| opts.get(s)).cloned().unwrap_or_else(|| "—".into());
                     let t = self.font.truncate(&text, r.w - 40);
                     cv.text_at(&mut self.font, r.x + 10, ty, &t, fg);
@@ -1191,9 +1219,17 @@ impl App {
                     for (k, l) in labels.iter().enumerate() {
                         let bw = self.font.text_width(l) + 32;
                         let primary = k == 0;
-                        cv.fill(bx, ctl.y, bw, ctl.h, if primary { accent } else { field });
+                        if primary {
+                            if focused {
+                                cv.round_glow(bx, ctl.y, bw, ctl.h, 8, accent, 60, 7.0);
+                            }
+                            cv.round_rect_v(bx, ctl.y, bw, ctl.h, 8, accent_top, accent_bot);
+                        } else {
+                            cv.round_rect(bx, ctl.y, bw, ctl.h, 8, field);
+                            cv.round_outline(bx, ctl.y, bw, ctl.h, 8, 1, mix(field, fg, 0.18));
+                        }
                         if focused && k == 0 {
-                            cv.outline(bx - 3, ctl.y - 3, bw + 6, ctl.h + 6, 1, accent);
+                            cv.round_outline(bx - 3, ctl.y - 3, bw + 6, ctl.h + 6, 11, 1, accent);
                         }
                         cv.text_at(&mut self.font, bx + 16, ty, l, if primary { accent_fg } else { fg });
                         hits.push((Rect::new(bx, ctl.y, bw, ctl.h), Hit::Button(i, k)));
@@ -1207,12 +1243,14 @@ impl App {
                     let swatch = matches!(row.ctl, Ctl::Color(_));
                     let r = Rect::new(ctl.x, ctl.y, if swatch { 180 } else { ctl.w.min(420) }, ctl.h);
                     let editing = self.edit.as_ref().filter(|e| e.row == i);
-                    cv.fill(r.x, r.y, r.w, r.h, field);
-                    cv.outline(
+                    cv.round_rect(r.x, r.y, r.w, r.h, 8, field);
+                    cv.fill(r.x + 8, r.y + 1, r.w - 16, 1, mix(field, 0xffffff, 0.08));
+                    cv.round_outline(
                         r.x,
                         r.y,
                         r.w,
                         r.h,
+                        8,
                         1,
                         if editing.is_some() || focused { accent } else { mix(field, fg, 0.15) },
                     );
@@ -1223,8 +1261,8 @@ impl App {
                         cv.fill(r.x + 9 + tw, ty, 2, fh, accent);
                     }
                     if swatch && let Ok(c) = parse_color(editing.map(|e| e.text.as_str()).unwrap_or(v)) {
-                        cv.fill(r.x + r.w + 10, r.y, r.h * 2, r.h, c);
-                        cv.outline(r.x + r.w + 10, r.y, r.h * 2, r.h, 1, mix(bg, fg, 0.3));
+                        cv.round_rect(r.x + r.w + 10, r.y, r.h * 2, r.h, 5, c);
+                        cv.round_outline(r.x + r.w + 10, r.y, r.h * 2, r.h, 5, 1, mix(bg, fg, 0.3));
                     }
                     hits.push((r, Hit::Row(i)));
                 }
@@ -1236,8 +1274,8 @@ impl App {
 
         // monitor arrangement
         if let Some(a) = mon_area {
-            cv.fill(a.x, a.y, a.w, a.h, mix(bg, side, 0.6));
-            cv.outline(a.x, a.y, a.w, a.h, 1, mix(bg, fg, 0.12));
+            cv.round_rect(a.x, a.y, a.w, a.h, 10, mix(bg, side, 0.6));
+            cv.round_outline(a.x, a.y, a.w, a.h, 10, 1, mix(bg, fg, 0.12));
             let on: Vec<usize> = (0..self.mons.len()).filter(|&i| self.mons[i].enabled).collect();
             let off: Vec<usize> = (0..self.mons.len()).filter(|&i| !self.mons[i].enabled).collect();
             let (mut bx0, mut by0, mut bx1, mut by1) = (0, 0, 1, 1);
@@ -1275,15 +1313,18 @@ impl App {
                     ((mh as f64 * s).round() as i32).max(14),
                 );
                 let sel = i == self.mon_sel;
-                let fill = if !m.enabled {
-                    mix(bg, fg, 0.05)
+                let (fill, fill_bot) = if !m.enabled {
+                    (mix(bg, fg, 0.05), mix(bg, fg, 0.02))
                 } else if sel {
-                    mix(field, accent, 0.35)
+                    (mix(field, accent, 0.40), mix(field, accent, 0.25))
                 } else {
-                    field
+                    (mix(field, 0xffffff, 0.05), mix(field, 0x000000, 0.12))
                 };
-                cv.fill(r.x, r.y, r.w, r.h, fill);
-                cv.outline(r.x, r.y, r.w, r.h, if sel { 2 } else { 1 }, if sel { accent } else { dim });
+                if sel {
+                    cv.round_glow(r.x - 2, r.y - 2, r.w + 4, r.h + 4, 7, accent, 60, 7.0);
+                }
+                cv.round_rect_v(r.x, r.y, r.w, r.h, 6, fill, fill_bot);
+                cv.round_outline(r.x, r.y, r.w, r.h, 6, if sel { 2 } else { 1 }, if sel { accent } else { dim });
                 let name = self.font.truncate(&m.name, r.w - 12);
                 cv.text_at(&mut self.font, r.x + 6, r.y + 6, &name, fg);
                 let detail = if m.enabled {
@@ -1301,20 +1342,31 @@ impl App {
         }
 
         // sidebar (over the rows, which may scroll under it)
-        cv.fill(0, 0, SIDEBAR, h, side);
-        cv.text_at(&mut self.font, 20, 20, "Settings", dim);
+        cv.round_rect_v(0, 0, SIDEBAR, h, 0, mix(side, accent, 0.06), mix(side, 0x000000, 0.16));
+        cv.fill(SIDEBAR - 1, 0, 1, h, mix(side, fg, 0.10));
+        cv.text_at(&mut self.title_font, 20, 18, "Settings", fg);
+        cv.round_rect_v(20, 18 + self.title_font.height + 4, 36, 3, 2, accent_top, accent);
         for (i, (_, name)) in PANELS.iter().enumerate() {
-            let r = Rect::new(10, 54 + i as i32 * (fh + 20), SIDEBAR - 20, fh + 14);
+            let r = Rect::new(10, 76 + i as i32 * (fh + 22), SIDEBAR - 20, fh + 16);
             if i == self.panel {
-                cv.fill(r.x, r.y, r.w, r.h, accent);
+                cv.round_glow(r.x, r.y, r.w, r.h, 10, accent, 60, 6.0);
+                cv.round_rect_v(r.x, r.y, r.w, r.h, 10, accent_top, accent_bot);
             }
-            cv.text_at(&mut self.font, r.x + 12, r.y + 7, name, if i == self.panel { accent_fg } else { fg });
+            let ty = r.y + (r.h - fh) / 2;
+            cv.text_at(
+                &mut self.font,
+                r.x + 14,
+                ty,
+                name,
+                if i == self.panel { accent_fg } else { mix(fg, dim, 0.25) },
+            );
             hits.push((r, Hit::Panel(i)));
         }
 
         // status line
         let sh = fh + 14;
-        cv.fill(0, h - sh, w, sh, side);
+        cv.round_rect_v(0, h - sh, w, sh, 0, mix(side, fg, 0.04), mix(side, 0x000000, 0.12));
+        cv.fill(0, h - sh, w, 1, mix(side, fg, 0.12));
         let (msg, err) = match &self.status {
             Some((m, e)) => (m.clone(), *e),
             None => {
@@ -1347,12 +1399,13 @@ impl App {
                 py = (anchor.y - 2 - n as i32 * ih).max(4);
             }
             let r = Rect::new(anchor.x, py, pw, n as i32 * ih);
-            cv.fill(r.x - 1, r.y - 1, r.w + 2, r.h + 2, accent);
-            cv.fill(r.x, r.y, r.w, r.h, side);
+            cv.round_glow(r.x - 1, r.y - 1, r.w + 2, r.h + 2, 10, mix(side, 0x000000, 0.7), 130, 10.0);
+            cv.round_rect(r.x - 1, r.y - 1, r.w + 2, r.h + 2, 10, accent);
+            cv.round_rect_v(r.x, r.y, r.w, r.h, 9, mix(side, 0xffffff, 0.07), mix(side, 0x000000, 0.05));
             for (k, o) in pp.opts.iter().enumerate().skip(pp.top).take(n) {
                 let iy = r.y + (k - pp.top) as i32 * ih;
                 if k == pp.sel {
-                    cv.fill(r.x, iy, r.w, ih, accent);
+                    cv.round_rect_v(r.x + 2, iy + 1, r.w - 4, ih - 2, 6, accent_top, accent_bot);
                 }
                 let t = self.font.truncate(o, r.w - 20);
                 cv.text_at(&mut self.font, r.x + 10, iy + 6, &t, if k == pp.sel { accent_fg } else { fg });
@@ -1489,15 +1542,12 @@ impl App {
 
     fn motion(&mut self, x: i32, y: i32) {
         match &mut self.drag {
-            Some(Drag::Slider { row, track, min, max, step, v }) => {
+            Some(Drag::Slider { row: _, track, min, max, step, v }) => {
                 let nv = Self::slider_value(*track, x, *min, *max, *step);
                 if nv != *v {
                     *v = nv;
-                    let row = *row;
-                    if self.live_at.elapsed() > Duration::from_millis(70) {
-                        self.live_at = Instant::now();
-                        self.act(row, Act::Live(nv));
-                    }
+                    // Apply on release (Act::Set) instead of every drag step,
+                    // so pactl/xinput aren't flooded while dragging.
                 }
             }
             Some(Drag::Mon { idx, start, orig }) => {
@@ -1688,6 +1738,16 @@ impl App {
                     self.refresh(Some("outputs"));
                 }
                 dirty = true;
+            }
+            if Instant::now() >= self.next_panel {
+                self.next_panel = Instant::now() + Duration::from_millis(600);
+                if let Ok(p) = crate::ipc::request("return de.settings.take_panel() or ''")
+                    && let Some(i) = PANELS.iter().position(|(id, _)| *id == p.trim())
+                    && i != self.panel
+                {
+                    self.set_panel(i);
+                    dirty = true;
+                }
             }
             if Instant::now() >= self.next_refresh {
                 self.next_refresh = Instant::now() + Duration::from_secs(3);

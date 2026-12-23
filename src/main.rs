@@ -145,6 +145,10 @@ fn main() {
                     while !p.exists() && std::time::Instant::now() < until {
                         std::thread::sleep(std::time::Duration::from_millis(10));
                     }
+                    if !p.exists() {
+                        eprintln!("mlcde: screenshot was not written: {}", p.display());
+                        std::process::exit(1);
+                    }
                 }
                 if !out.is_empty() && out != "nil" {
                     println!("{out}");

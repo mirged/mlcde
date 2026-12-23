@@ -218,7 +218,9 @@ fn walk(root: &Path, dir: &Path, f: &mut dyn FnMut(String, &Path), stamp: &mut S
     let mut entries: Vec<_> = rd.flatten().map(|e| e.path()).collect();
     entries.sort();
     for p in entries {
-        if p.is_dir() {
+        // Don't follow symlinks: a symlink cycle would recurse forever.
+        let is_dir = p.symlink_metadata().map(|m| m.file_type().is_dir()).unwrap_or(false);
+        if is_dir {
             walk(root, &p, f, stamp);
         } else if p.extension().is_some_and(|e| e == "desktop") {
             // files are edited in place (dir mtime unchanged): watch them too

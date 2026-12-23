@@ -407,6 +407,28 @@ pub fn blend(dst: u32, src: u32, a: u32) -> u32 {
     mix(16) | mix(8) | mix(0)
 }
 
+/// Linear blend between two colours: `t` = 0 gives `a`, 1 gives `b`.
+pub fn mix(a: u32, b: u32, t: f32) -> u32 {
+    let ch = |s: u32| {
+        let (x, y) = (((a >> s) & 0xff) as f32, ((b >> s) & 0xff) as f32);
+        ((x + (y - x) * t).round().clamp(0.0, 255.0) as u32) << s
+    };
+    ch(16) | ch(8) | ch(0)
+}
+
+/// Signed distance from (`px`, `py`) to a rounded rectangle; negative inside.
+fn rrect_sdf(px: f32, py: f32, x: f32, y: f32, w: f32, h: f32, r: f32) -> f32 {
+    let cx = x + w / 2.0;
+    let cy = y + h / 2.0;
+    let hx = (w / 2.0 - r).max(0.0);
+    let hy = (h / 2.0 - r).max(0.0);
+    let qx = (px - cx).abs() - hx;
+    let qy = (py - cy).abs() - hy;
+    let ox = qx.max(0.0);
+    let oy = qy.max(0.0);
+    (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r
+}
+
 impl Canvas {
     pub fn new(w: usize, h: usize, bg: u32) -> Canvas {
         Canvas { w, h, px: vec![bg; w * h] }
@@ -510,6 +532,165 @@ impl Canvas {
         self.fill(x + w - t, y, t, h, color);
     }
 
+    /// Blends `color` into the canvas at pixel (`x`, `y`) with coverage `cov`
+    /// (0..=1) and opacity `a` (0..=255).
+    #[inline]
+    fn blend_cov(&mut self, x: i32, y: i32, color: u32, cov: f32, a: u32) {
+        if x < 0 || y < 0 || x >= self.w as i32 || y >= self.h as i32 || cov <= 0.0 {
+            return;
+        }
+        let alpha = (cov.clamp(0.0, 1.0) * a as f32).round() as u32;
+        if alpha == 0 {
+            return;
+        }
+        let i = y as usize * self.w + x as usize;
+        self.px[i] = blend(self.px[i], color, alpha);
+    }
+
+    /// Filled rectangle with anti-aliased rounded corners.
+    pub fn round_rect(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32) {
+        self.round_rect_alpha(x, y, w, h, radius, color, 255);
+    }
+
+    /// Like [`Canvas::round_rect`], with opacity `a` (0..=255).
+    #[allow(clippy::too_many_arguments)]
+    pub fn round_rect_alpha(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32, a: u32) {
+        if w <= 0 || h <= 0 || a == 0 {
+            return;
+        }
+        let r = radius.min(w / 2).min(h / 2).max(0) as f32;
+        let (fx, fy, fw, fh) = (x as f32, y as f32, w as f32, h as f32);
+        let x0 = x.max(0);
+        let x1 = (x + w).min(self.w as i32);
+        let y0 = y.max(0);
+        let y1 = (y + h).min(self.h as i32);
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let d = rrect_sdf(px as f32 + 0.5, py as f32 + 0.5, fx, fy, fw, fh, r);
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                self.blend_cov(px, py, color, cov, a);
+            }
+        }
+    }
+
+    /// Rounded rectangle filled with a vertical gradient: `top` at the top
+    /// edge, `bottom` at the bottom edge.
+    #[allow(clippy::too_many_arguments)]
+    pub fn round_rect_v(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, top: u32, bottom: u32) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let x0 = x.max(0);
+        let x1 = (x + w).min(self.w as i32);
+        let y0 = y.max(0);
+        let y1 = (y + h).min(self.h as i32);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let r = radius.min(w / 2).min(h / 2).max(0);
+        if r == 0 {
+            for py in y0..y1 {
+                let t = ((py - y) as f32 + 0.5) / h as f32;
+                let color = mix(top, bottom, t);
+                let row = &mut self.px[py as usize * self.w + x0 as usize..py as usize * self.w + x1 as usize];
+                row.fill(color);
+            }
+            return;
+        }
+        let (fx, fy, fw, fh, fr) = (x as f32, y as f32, w as f32, h as f32, r as f32);
+        let (mid0, mid1) = ((x + r).max(x0), (x + w - r).min(x1));
+        for py in y0..y1 {
+            let t = ((py - y) as f32 + 0.5) / h as f32;
+            let color = mix(top, bottom, t);
+            let row = py as usize * self.w;
+            if py >= y + r && py < y + h - r {
+                self.px[row + x0 as usize..row + x1 as usize].fill(color);
+                continue;
+            }
+            // only the corner arcs need anti-aliasing
+            let (l_end, r_start) = if mid0 < mid1 {
+                self.px[row + mid0 as usize..row + mid1 as usize].fill(color);
+                (mid0, mid1)
+            } else {
+                (x0, x0)
+            };
+            for px in x0..l_end {
+                let d = rrect_sdf(px as f32 + 0.5, py as f32 + 0.5, fx, fy, fw, fh, fr);
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                self.blend_cov(px, py, color, cov, 255);
+            }
+            for px in r_start..x1 {
+                let d = rrect_sdf(px as f32 + 0.5, py as f32 + 0.5, fx, fy, fw, fh, fr);
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                self.blend_cov(px, py, color, cov, 255);
+            }
+        }
+    }
+
+    /// Soft glow around a rounded rectangle: `strength` (0..=255) at the
+    /// edge, fading out over `spread` pixels.
+    #[allow(clippy::too_many_arguments)]
+    pub fn round_glow(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32, strength: u32, spread: f32) {
+        if w <= 0 || h <= 0 || strength == 0 || spread <= 0.0 {
+            return;
+        }
+        let r = radius.min(w / 2).min(h / 2).max(0) as f32;
+        let (fx, fy, fw, fh) = (x as f32, y as f32, w as f32, h as f32);
+        let ex = spread.ceil() as i32;
+        let x0 = (x - ex).max(0);
+        let x1 = (x + w + ex).min(self.w as i32);
+        let y0 = (y - ex).max(0);
+        let y1 = (y + h + ex).min(self.h as i32);
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let d = rrect_sdf(px as f32 + 0.5, py as f32 + 0.5, fx, fy, fw, fh, r);
+                if d >= spread {
+                    continue;
+                }
+                let cov = if d > 0.0 {
+                    let k = 1.0 - d / spread;
+                    k * k
+                } else {
+                    1.0
+                };
+                self.blend_cov(px, py, color, cov, strength);
+            }
+        }
+    }
+
+    /// Anti-aliased rounded rectangle outline of thickness `t`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn round_outline(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, t: i32, color: u32) {
+        if w <= 0 || h <= 0 || t <= 0 {
+            return;
+        }
+        let r = radius.min(w / 2).min(h / 2).max(0) as f32;
+        let (fx, fy, fw, fh) = (x as f32, y as f32, w as f32, h as f32);
+        let ft = t as f32;
+        let x0 = x.max(0);
+        let x1 = (x + w).min(self.w as i32);
+        let y0 = y.max(0);
+        let y1 = (y + h).min(self.h as i32);
+        // coverage is zero beyond the border band, so skip the interior
+        let band = t + 1;
+        for py in y0..y1 {
+            let full = py < y + band || py >= y + h - band;
+            let (a0, a1, b0, b1) = if full {
+                (x0, x1, 0, 0)
+            } else {
+                let (a0, a1) = (x0, (x + band).min(x1));
+                let (b0, b1) = ((x + w - band).max(x0), x1);
+                if b0 < a1 { (x0, x1, 0, 0) } else { (a0, a1, b0, b1) }
+            };
+            for px in (a0..a1).chain(b0..b1) {
+                let d = rrect_sdf(px as f32 + 0.5, py as f32 + 0.5, fx, fy, fw, fh, r);
+                let outer = (0.5 - d).clamp(0.0, 1.0);
+                let inner = (0.5 - (d + ft)).clamp(0.0, 1.0);
+                self.blend_cov(px, py, color, outer * (1.0 - inner), 255);
+            }
+        }
+    }
+
     /// Uploads the canvas to `win` in strips that fit the server's request size limit.
     pub fn put<C: Connection>(&self, conn: &C, win: Window, gc: Gcontext, depth: u8) {
         self.put_at(conn, win, gc, depth, 0, 0);
@@ -597,6 +778,21 @@ mod tests {
                 "split a cluster: {t:?}"
             );
         }
+    }
+
+    #[test]
+    fn gradient_and_glow() {
+        let mut c = Canvas::new(10, 10, 0);
+        c.round_rect_v(0, 0, 10, 10, 0, 0x000000, 0xffffff);
+        let top = c.px[0] & 0xff;
+        let bottom = c.px[9 * 10] & 0xff;
+        assert!(top < 30 && bottom > 225, "{top} {bottom}");
+        let mut c = Canvas::new(20, 20, 0);
+        c.round_glow(5, 5, 10, 10, 2, 0xffffff, 255, 4.0);
+        assert_eq!(c.px[10 * 20 + 10], 0xffffff);
+        let near = c.px[10 * 20 + 16] & 0xff;
+        assert!(near > 0 && near < 255, "{near}");
+        assert_eq!(c.px[10 * 20 + 19], 0);
     }
 
     #[test]
