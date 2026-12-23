@@ -68,5 +68,5 @@ de.rule { match = { class = "Gimp.*" }, floating = true }
 de.on("urgent", function(c) de.notify("attention: " .. (c.title or "?")) end)
 
 -- Autostart
+-- (no feh needed: de.config { wallpaper = "~/Pictures/wallpaper.jpg" })
 de.spawn_once("picom -b")
-de.spawn_once("feh --bg-fill ~/Pictures/wallpaper.jpg")

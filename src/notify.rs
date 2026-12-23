@@ -23,7 +23,9 @@ use x11rb::protocol::xproto::{
 };
 
 use crate::dbus::{self, Message, Writer};
-use crate::draw::Canvas;
+use crate::draw::{Canvas, mix};
+use crate::layout::Rect;
+use crate::wallpaper::POPUP_RADIUS;
 use crate::wm::{Arg, Core};
 
 const NAME: &str = "org.freedesktop.Notifications";
@@ -86,13 +88,23 @@ pub struct State {
 pub fn plain(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut in_tag = false;
-    for c in s.chars() {
-        match c {
-            '<' => in_tag = true,
-            '>' if in_tag => in_tag = false,
-            c if !in_tag => out.push(c),
-            _ => {}
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_tag {
+            if c == '>' {
+                in_tag = false;
+            }
+            continue;
         }
+        if c == '<' {
+            // Only a leading letter or '/' starts a markup tag; a bare '<'
+            // (as in "1 < 2") is kept as text.
+            if chars.peek().map(|&n| n.is_alphabetic() || n == '/').unwrap_or(false) {
+                in_tag = true;
+                continue;
+            }
+        }
+        out.push(c);
     }
     out.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
 }
@@ -245,8 +257,10 @@ const INTROSPECT: &str = r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Obj
  </interface>
 </node>"#;
 
-const PAD: i32 = 10;
-const GAP: i32 = 6;
+const PAD: i32 = 14;
+const GAP: i32 = 10;
+/// The round badge with the icon.
+const BADGE: i32 = 34;
 
 impl Core {
     /// Starts or stops the daemon to match the config.
@@ -375,10 +389,11 @@ impl Core {
         self.notify_layout();
     }
 
+    /// The title and the wrapped body: (text, is the title).
     fn notify_lines(&mut self, n: &Note, width: i32) -> Vec<(String, bool)> {
         let mut lines = vec![];
         let title = if n.summary.is_empty() { n.app.clone() } else { n.summary.clone() };
-        lines.push((self.font.truncate(&title, width), true));
+        lines.push((self.bold.truncate(&title, width), true));
         for para in n.body.lines().filter(|l| !l.trim().is_empty()) {
             let mut cur = String::new();
             for word in para.split_whitespace() {
@@ -411,18 +426,22 @@ impl Core {
         let mi = self.mon.min(self.monitors.len().saturating_sub(1));
         let Some(area) = self.monitors.get(mi).map(|_| self.work_area(mi)) else { return };
         let w = cfg.width.clamp(120, area.w.max(120));
-        let line_h = self.font.height + 2;
+        let line_h = self.font.height + 3;
         let (right, bottom) = (cfg.position.ends_with("right"), cfg.position.starts_with("bottom"));
         let x = if right { area.x + area.w - w - GAP } else { area.x + GAP };
         let mut y = if bottom { area.y + area.h - GAP } else { area.y + GAP };
         let c = self.cfg.colors.clone();
         for i in 0..self.notes.popups.len() {
             let note = self.notes.popups[i].note.clone();
-            let lines = self.notify_lines(&note, w - 2 * PAD);
-            let h = lines.len() as i32 * line_h + 2 * PAD - 2;
+            let tx = PAD + BADGE + 12;
+            let lines = self.notify_lines(&note, w - tx - PAD);
+            // the app's name on top, unless it already is the title
+            let app = if note.summary.is_empty() { String::new() } else { self.font.truncate(&note.app, w - tx - PAD) };
+            let n_lines = lines.len() as i32 + !app.is_empty() as i32;
+            let text_h = n_lines * line_h - 3;
+            let h = text_h.max(BADGE) + 2 * PAD;
             let top = if bottom { y - h } else { y };
-            let p = &mut self.notes.popups[i];
-            if p.win == NONE {
+            if self.notes.popups[i].win == NONE {
                 let Ok(win) = self.conn.generate_id() else { continue };
                 let aux = CreateWindowAux::new()
                     .override_redirect(1)
@@ -441,24 +460,47 @@ impl Core {
                     self.visual,
                     &aux,
                 );
+                self.mark_popup(win);
+                self.round_popup(win, w, h);
                 let _ = self.conn.map_window(win);
-                p.win = win;
+                self.notes.popups[i].win = win;
             }
+            let p = &mut self.notes.popups[i];
             p.h = h;
             let win = p.win;
+            self.round_popup(win, w, h);
             let aux =
                 ConfigureWindowAux::new().x(x).y(top).width(w as u32).height(h as u32).stack_mode(StackMode::ABOVE);
             let _ = self.conn.configure_window(win, &aux);
-            let border = match note.urgency {
-                2 => c.urgent_bg,
-                0 => c.dim_fg,
-                _ => c.accent_bg,
+            let soft = mix(c.dim_fg, c.menu_fg, 0.30);
+            let (hue, icon) = match note.urgency {
+                2 => (c.urgent_bg, "alert"),
+                0 => (soft, "bell"),
+                _ => (c.accent_bg, "bell"),
             };
             let mut canvas = Canvas::new(w as usize, h as usize, c.menu_bg);
-            canvas.outline(0, 0, w, h, 2, border);
-            for (k, (text, bold)) in lines.iter().enumerate() {
-                let fg = if *bold { border } else { c.menu_fg };
-                canvas.text_at(&mut self.font, PAD, PAD + k as i32 * line_h, text, fg);
+            let pane = self.pane(c.menu_bg, 0);
+            self.glass.fill(&mut canvas, (x, top), Rect::new(0, 0, w, h), pane, 0.05);
+            if note.urgency == 2 {
+                canvas.round_outline(0, 0, w, h, POPUP_RADIUS, 1, hue);
+            } else {
+                canvas.round_edge(0, 0, w, h, POPUP_RADIUS, 0xffffff, 70, 24);
+            }
+            canvas.round_rect_alpha(PAD, PAD, BADGE, BADGE, BADGE / 2, hue, 46);
+            let k = 18;
+            crate::icons::draw(&mut canvas, icon, PAD + (BADGE - k) / 2, PAD + (BADGE - k) / 2, k, hue);
+            let mut ty = (h - text_h) / 2;
+            if !app.is_empty() {
+                canvas.text_at(&mut self.font, tx, ty, &app, soft);
+                ty += line_h;
+            }
+            for (text, title) in &lines {
+                if *title {
+                    canvas.text_at(&mut self.bold, tx, ty, text, c.menu_fg);
+                } else {
+                    canvas.text_at(&mut self.font, tx, ty, text, mix(c.menu_fg, c.dim_fg, 0.25));
+                }
+                ty += line_h;
             }
             canvas.put(&self.conn, win, self.gc, self.depth);
             y = if bottom { top - GAP } else { top + h + GAP };
@@ -473,6 +515,11 @@ impl Core {
         for id in due {
             self.notify_close(id, Reason::Expired);
         }
+    }
+
+    /// The popups' windows, bottom to top.
+    pub fn notify_windows(&self) -> Vec<Window> {
+        self.notes.popups.iter().map(|p| p.win).filter(|&w| w != NONE).collect()
     }
 
     /// True while we own the name on the bus.

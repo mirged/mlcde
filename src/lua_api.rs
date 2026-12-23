@@ -359,7 +359,8 @@ pub fn parse_segments(v: Value) -> mlua::Result<Vec<Segment>> {
                 None => Ok(None),
             }
         };
-        Ok(Segment { text: t.get::<Option<String>>("text")?.unwrap_or_default(), fg: col("fg")?, bg: col("bg")? })
+        let icon = t.get::<Option<String>>("icon")?.filter(|i| crate::icons::exists(i));
+        Ok(Segment { icon, text: t.get::<Option<String>>("text")?.unwrap_or_default(), fg: col("fg")?, bg: col("bg")? })
     }
     Ok(match v {
         Value::Nil | Value::Boolean(false) => vec![],
@@ -368,7 +369,7 @@ pub fn parse_segments(v: Value) -> mlua::Result<Vec<Segment>> {
             vec![Segment { text: v.to_string()?, ..Default::default() }]
         }
         Value::Table(t) => {
-            if t.contains_key("text")? {
+            if t.contains_key("text")? || t.contains_key("icon")? {
                 vec![one(&t)?]
             } else {
                 let mut out = vec![];
@@ -804,6 +805,9 @@ pub fn install(lua: &Lua, core: &Shared, is_restart: bool) -> mlua::Result<()> {
         "config",
         func(lua, core, |lua, c, t: Table| {
             let ch = c.cfg.apply(&t)?;
+            if t.contains_key("wallpaper")? || t.contains_key("background")? {
+                c.wallpaper_configured();
+            }
             if ch.workspaces {
                 c.sync_workspaces();
             }
@@ -835,6 +839,7 @@ pub fn install(lua: &Lua, core: &Shared, is_restart: bool) -> mlua::Result<()> {
                 c.notify_sync();
                 // live reconfiguration
                 c.update_monitors();
+                c.redraw_surfaces();
                 let f = c.focused;
                 c.focused = None;
                 c.focus(f);
@@ -1045,7 +1050,13 @@ pub fn install(lua: &Lua, core: &Shared, is_restart: bool) -> mlua::Result<()> {
     )?;
 
     // --- process / session
-    de.set("spawn", lua.create_function(|_, cmd: String| spawn(&cmd).map_err(|e| rt(format!("spawn '{cmd}': {e}"))))?)?;
+    de.set(
+        "spawn",
+        func(lua, core, |_, c, cmd: String| {
+            c.note_launch();
+            spawn(&cmd).map_err(|e| rt(format!("spawn '{cmd}': {e}")))
+        })?,
+    )?;
     // de.spawn_read(cmd, function(stdout, status) end, { timeout = secs })
     de.set(
         "spawn_read",

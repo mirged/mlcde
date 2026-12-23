@@ -14,7 +14,9 @@ use ab_glyph::{Font as _, FontVec, GlyphId, PxScale, ScaleFont, point};
 use unicode_segmentation::UnicodeSegmentation;
 
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{ConnectionExt, Gcontext, ImageFormat, Window};
+use x11rb::protocol::xproto::{ConnectionExt, Drawable, Gcontext, ImageFormat, Window};
+
+use crate::layout::Rect;
 
 /// Fonts found through fontconfig for characters no configured font covers.
 const MAX_FACES: usize = 12;
@@ -407,6 +409,46 @@ pub fn blend(dst: u32, src: u32, a: u32) -> u32 {
     mix(16) | mix(8) | mix(0)
 }
 
+/// Linear blend between two colours: `t` = 0 gives `a`, 1 gives `b`.
+pub fn mix(a: u32, b: u32, t: f32) -> u32 {
+    let ch = |s: u32| {
+        let (x, y) = (((a >> s) & 0xff) as f32, ((b >> s) & 0xff) as f32);
+        ((x + (y - x) * t).round().clamp(0.0, 255.0) as u32) << s
+    };
+    ch(16) | ch(8) | ch(0)
+}
+
+/// Gives freed memory back to the system, after a burst of large buffers.
+pub fn trim_heap() {
+    // SAFETY: plain glibc call.
+    unsafe { libc::malloc_trim(0) };
+}
+
+/// Reads the pixels of a 24/32-bit drawable at `r` (0xRRGGBB).
+pub fn read_pixels<C: Connection>(conn: &C, d: Drawable, r: Rect) -> Option<Vec<u32>> {
+    let n = (r.w.max(0) * r.h.max(0)) as usize;
+    let img = conn
+        .get_image(ImageFormat::Z_PIXMAP, d, r.x as i16, r.y as i16, r.w as u16, r.h as u16, !0)
+        .ok()?
+        .reply()
+        .ok()?;
+    (n > 0 && img.data.len() >= n * 4)
+        .then(|| img.data.as_chunks::<4>().0[..n].iter().map(|b| u32::from_le_bytes([b[0], b[1], b[2], 0])).collect())
+}
+
+/// Signed distance from (`px`, `py`) to a rounded rectangle; negative inside.
+fn rrect_sdf(px: f32, py: f32, x: f32, y: f32, w: f32, h: f32, r: f32) -> f32 {
+    let cx = x + w / 2.0;
+    let cy = y + h / 2.0;
+    let hx = (w / 2.0 - r).max(0.0);
+    let hy = (h / 2.0 - r).max(0.0);
+    let qx = (px - cx).abs() - hx;
+    let qy = (py - cy).abs() - hy;
+    let ox = qx.max(0.0);
+    let oy = qy.max(0.0);
+    (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r
+}
+
 impl Canvas {
     pub fn new(w: usize, h: usize, bg: u32) -> Canvas {
         Canvas { w, h, px: vec![bg; w * h] }
@@ -477,37 +519,151 @@ impl Canvas {
         }
     }
 
-    /// Draws a `sw`×`sh` image scaled (nearest neighbour) into the rect at
-    /// (`dx`, `dy`) of size `dw`×`dh`, clipped to the canvas.
+    /// Draws a `sw`×`sh` image scaled into `d` with rounded corners.
+    pub fn blit_scaled(&mut self, src: &[u32], sw: usize, sh: usize, d: Rect, radius: i32) {
+        if sw == 0 || sh == 0 || d.w <= 0 || d.h <= 0 || src.len() < sw * sh {
+            return;
+        }
+        let at = |v: i32, len: i32, n: usize| ((v as i64 * n as i64 / len as i64) as usize).min(n - 1);
+        self.round_fill_with(d.x, d.y, d.w, d.h, radius, |x, y| {
+            src[at(y - d.y, d.h, sh) * sw + at(x - d.x, d.w, sw)] & 0xff_ffff
+        });
+    }
+
+    /// Blends `color` into the canvas at pixel (`x`, `y`) with coverage `cov`
+    /// (0..=1) and opacity `a` (0..=255).
+    #[inline]
+    pub fn blend_cov(&mut self, x: i32, y: i32, color: u32, cov: f32, a: u32) {
+        if x < 0 || y < 0 || x >= self.w as i32 || y >= self.h as i32 || cov <= 0.0 {
+            return;
+        }
+        let alpha = (cov.clamp(0.0, 1.0) * a as f32).round() as u32;
+        if alpha == 0 {
+            return;
+        }
+        let i = y as usize * self.w + x as usize;
+        self.px[i] = blend(self.px[i], color, alpha);
+    }
+
+    /// Filled rectangle with anti-aliased rounded corners.
+    pub fn round_rect(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32) {
+        self.round_rect_alpha(x, y, w, h, radius, color, 255);
+    }
+
+    /// Like [`Canvas::round_rect`], with opacity `a` (0..=255).
     #[allow(clippy::too_many_arguments)]
-    pub fn blit_scaled(&mut self, src: &[u32], sw: usize, sh: usize, dx: i32, dy: i32, dw: i32, dh: i32) {
-        if sw == 0 || sh == 0 || dw <= 0 || dh <= 0 || src.len() < sw * sh {
+    pub fn round_rect_alpha(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32, a: u32) {
+        if w <= 0 || h <= 0 || a == 0 {
             return;
         }
-        let x0 = dx.clamp(0, self.w as i32);
-        let x1 = (dx + dw).clamp(0, self.w as i32);
-        let y0 = dy.clamp(0, self.h as i32);
-        let y1 = (dy + dh).clamp(0, self.h as i32);
-        if x0 >= x1 || y0 >= y1 {
-            return;
-        }
-        let cols: Vec<usize> =
-            (x0..x1).map(|x| (((x - dx) as i64 * sw as i64 / dw as i64) as usize).min(sw - 1)).collect();
-        for y in y0..y1 {
-            let sy = (((y - dy) as i64 * sh as i64 / dh as i64) as usize).min(sh - 1);
-            let srow = &src[sy * sw..sy * sw + sw];
-            let drow = &mut self.px[y as usize * self.w + x0 as usize..y as usize * self.w + x1 as usize];
-            for (d, &sx) in drow.iter_mut().zip(&cols) {
-                *d = srow[sx];
+        let r = radius.min(w / 2).min(h / 2).max(0) as f32;
+        let (fx, fy, fw, fh) = (x as f32, y as f32, w as f32, h as f32);
+        let x0 = x.max(0);
+        let x1 = (x + w).min(self.w as i32);
+        let y0 = y.max(0);
+        let y1 = (y + h).min(self.h as i32);
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let d = rrect_sdf(px as f32 + 0.5, py as f32 + 0.5, fx, fy, fw, fh, r);
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                self.blend_cov(px, py, color, cov, a);
             }
         }
     }
 
-    pub fn outline(&mut self, x: i32, y: i32, w: i32, h: i32, t: i32, color: u32) {
-        self.fill(x, y, w, t, color);
-        self.fill(x, y + h - t, w, t, color);
-        self.fill(x, y, t, h, color);
-        self.fill(x + w - t, y, t, h, color);
+    /// Rounded rectangle whose colour comes from `color(x, y)` (canvas pixels).
+    pub fn round_fill_with(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        radius: i32,
+        mut color: impl FnMut(i32, i32) -> u32,
+    ) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let r = radius.min(w / 2).min(h / 2).max(0);
+        for py in y.max(0)..(y + h).min(self.h as i32) {
+            let corner_row = py < y + r || py >= y + h - r;
+            for px in x.max(0)..(x + w).min(self.w as i32) {
+                let c = color(px, py);
+                if corner_row && (px < x + r || px >= x + w - r) {
+                    let d =
+                        rrect_sdf(px as f32 + 0.5, py as f32 + 0.5, x as f32, y as f32, w as f32, h as f32, r as f32);
+                    self.blend_cov(px, py, c, 0.5 - d, 255);
+                } else {
+                    self.px[py as usize * self.w + px as usize] = c;
+                }
+            }
+        }
+    }
+
+    /// A hairline just inside a rounded rectangle, whose opacity goes from
+    /// `top` to `bottom` (0..=255): light falling on an edge from above.
+    #[allow(clippy::too_many_arguments)]
+    pub fn round_edge(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32, top: u32, bottom: u32) {
+        self.ring(x, y, w, h, radius, 1, |t| (color, top as f32 + (bottom as f32 - top as f32) * t));
+    }
+
+    /// Soft shadow around (not under) a rounded rectangle, `spread` pixels wide.
+    #[allow(clippy::too_many_arguments)]
+    pub fn round_shadow(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, strength: u32, spread: i32) {
+        let r = radius.min(w / 2).min(h / 2).max(0) as f32;
+        for py in (y - spread).max(0)..(y + h + spread).min(self.h as i32) {
+            for px in (x - spread).max(0)..(x + w + spread).min(self.w as i32) {
+                // well inside: nothing to draw
+                if py > y + radius && py < y + h - radius && px > x + 1 && px < x + w - 1 {
+                    continue;
+                }
+                let d = rrect_sdf(px as f32 + 0.5, py as f32 + 0.5, x as f32, y as f32, w as f32, h as f32, r);
+                let k = 1.0 - d.max(0.0) / spread as f32;
+                self.blend_cov(px, py, 0, (d + 0.5).clamp(0.0, 1.0) * k.max(0.0).powi(2), strength);
+            }
+        }
+    }
+
+    /// Anti-aliased rounded rectangle outline of thickness `t`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn round_outline(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, t: i32, color: u32) {
+        self.ring(x, y, w, h, radius, t, |_| (color, 255.0));
+    }
+
+    /// Outline of thickness `t` whose colour and opacity depend on the height
+    /// (0 at the top, 1 at the bottom).
+    #[allow(clippy::too_many_arguments)]
+    fn ring(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, t: i32, ink: impl Fn(f32) -> (u32, f32)) {
+        if w <= 0 || h <= 0 || t <= 0 {
+            return;
+        }
+        let r = radius.min(w / 2).min(h / 2).max(0) as f32;
+        let (fx, fy, fw, fh) = (x as f32, y as f32, w as f32, h as f32);
+        let ft = t as f32;
+        let x0 = x.max(0);
+        let x1 = (x + w).min(self.w as i32);
+        let y0 = y.max(0);
+        let y1 = (y + h).min(self.h as i32);
+        // coverage is zero beyond the border band, so skip the interior
+        let band = t + 1;
+        let arc = band.max(r as i32);
+        for py in y0..y1 {
+            let (color, a) = ink((py - y) as f32 / h as f32);
+            let full = py < y + arc || py >= y + h - arc;
+            let (a0, a1, b0, b1) = if full {
+                (x0, x1, 0, 0)
+            } else {
+                let (a0, a1) = (x0, (x + band).min(x1));
+                let (b0, b1) = ((x + w - band).max(x0), x1);
+                if b0 < a1 { (x0, x1, 0, 0) } else { (a0, a1, b0, b1) }
+            };
+            for px in (a0..a1).chain(b0..b1) {
+                let d = rrect_sdf(px as f32 + 0.5, py as f32 + 0.5, fx, fy, fw, fh, r);
+                let outer = (0.5 - d).clamp(0.0, 1.0);
+                let inner = (0.5 - (d + ft)).clamp(0.0, 1.0);
+                self.blend_cov(px, py, color, outer * (1.0 - inner), a.round() as u32);
+            }
+        }
     }
 
     /// Uploads the canvas to `win` in strips that fit the server's request size limit.
@@ -597,6 +753,22 @@ mod tests {
                 "split a cluster: {t:?}"
             );
         }
+    }
+
+    #[test]
+    fn outlines_and_shadows() {
+        // the outline follows the corner instead of leaving a gap there
+        let mut c = Canvas::new(40, 40, 0);
+        c.round_outline(0, 0, 40, 40, 12, 1, 0xffffff);
+        let on = |x: usize, y: usize| c.px[y * 40 + x] & 0xff;
+        assert_eq!(on(0, 0), 0);
+        assert!((0..12).all(|y| (0..12).any(|x| on(x, y) > 60)), "gap in the corner");
+        assert!(on(20, 0) > 200 && on(20, 20) == 0);
+        // the shadow is outside only
+        let mut c = Canvas::new(40, 40, 0xffffff);
+        c.round_shadow(10, 10, 20, 20, 4, 200, 8);
+        assert_eq!(c.px[20 * 40 + 20], 0xffffff);
+        assert!(c.px[20 * 40 + 8] != 0xffffff && c.px[0] == 0xffffff);
     }
 
     #[test]

@@ -11,12 +11,19 @@ use std::time::SystemTime;
 
 use x11rb::NONE;
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{AtomEnum, ChangeWindowAttributesAux, ConnectionExt, Pixmap, PropMode};
+use x11rb::protocol::shape::{self, ConnectionExt as _};
+use x11rb::protocol::xproto::{
+    AtomEnum, ChangeWindowAttributesAux, ClipOrdering, ConnectionExt, Pixmap, PropMode, Rectangle, Window,
+};
 use x11rb::wrapper::ConnectionExt as _;
 
 use crate::draw::Canvas;
+use crate::glass::Glass;
 use crate::layout::Rect;
 use crate::wm::Core;
+
+/// Corner radius of the menu and the notifications.
+pub const POPUP_RADIUS: i32 = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Mode {
@@ -255,10 +262,14 @@ pub struct Key {
     monitors: Vec<Rect>,
 }
 
-type Done = (Key, Result<Canvas, String>);
+type Done = (Key, Result<(Canvas, Glass), String>);
 
 pub struct State {
-    pub pixmap: Pixmap,
+    pixmap: Pixmap,
+    /// The pixmap on the root window: ours, or another tool's (feh).
+    pub shown: Pixmap,
+    /// What was there when the wallpaper was last configured.
+    before: Pixmap,
     /// What the root shows now.
     applied: Option<Key>,
     /// What a worker thread is drawing.
@@ -270,7 +281,7 @@ pub struct State {
 impl Default for State {
     fn default() -> Self {
         let (tx, rx) = mpsc::channel();
-        State { pixmap: NONE, applied: None, pending: None, tx, rx }
+        State { pixmap: NONE, shown: NONE, before: NONE, applied: None, pending: None, tx, rx }
     }
 }
 
@@ -284,6 +295,11 @@ pub fn expand_home(p: &str) -> String {
 /// Decodes and draws the wallpaper: run on a worker thread, as a large
 /// photo takes a while (about 0.25 s for 6 MP).
 fn render(path: &str, mode: Mode, color: u32, w: usize, h: usize, monitors: &[Rect]) -> Result<Canvas, String> {
+    if let Some(p) = crate::scenery::preset(path) {
+        let mut canvas = Canvas::new(w, h, color);
+        crate::scenery::paint(p?, &mut canvas, monitors);
+        return Ok(canvas);
+    }
     let img = load(path)?;
     let mut canvas = Canvas::new(w, h, color);
     for &m in monitors {
@@ -301,6 +317,10 @@ impl Core {
         let color = wp.color.or(self.cfg.background);
         if color.is_none() && wp.path.is_none() {
             // neither: leave the root alone (feh & co.)
+            self.wallpaper.pending = None;
+            self.wallpaper.applied = None;
+            let now = self.root_pixmap();
+            self.adopt_wallpaper(now);
             return;
         }
         let color = color.unwrap_or(0);
@@ -329,7 +349,10 @@ impl Core {
         let wake = self.shots.waker();
         let run = move || {
             let t0 = std::time::Instant::now();
-            let r = render(&path, key.mode, key.color, w, h, &key.monitors);
+            let r = render(&path, key.mode, key.color, w, h, &key.monitors).map(|c| {
+                let g = Glass::new(&c.px, c.w, c.h);
+                (c, g)
+            });
             crate::log::debug!("wallpaper", "drew {path:?} in {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
             let _ = tx.send((key, r));
             // SAFETY: one byte to the main loop's own wake-up pipe.
@@ -349,8 +372,18 @@ impl Core {
                 continue; // superseded
             }
             self.wallpaper.pending = None;
-            let canvas = match r {
-                Ok(c) => c,
+            // The config or ~/.xinitrc ran feh or the like while a built-in
+            // wallpaper was being drawn: that one was meant.
+            let now = self.root_pixmap();
+            let built_in = key.path.as_ref().is_some_and(|p| crate::scenery::preset(&p.0).is_some());
+            if built_in && now != NONE && now != self.wallpaper.pixmap && now != self.wallpaper.before {
+                crate::log::info!("wallpaper", "another program set one meanwhile: kept");
+                self.wallpaper.applied = Some(key);
+                self.adopt_wallpaper(now);
+                continue;
+            }
+            let (canvas, glass) = match r {
+                Ok(x) => x,
                 Err(e) => {
                     self.report_error(format!("wallpaper: {e}"));
                     self.set_root_color(key.color);
@@ -373,8 +406,13 @@ impl Core {
                 self.conn.change_property32(PropMode::REPLACE, self.root, a.ESETROOT_PMAP_ID, AtomEnum::PIXMAP, &[pm]);
             self.free_wallpaper_pixmap();
             self.wallpaper.pixmap = pm;
+            self.wallpaper.shown = pm;
+            self.set_glass(glass);
             crate::log::info!("wallpaper", "set {} ({})", key.path.as_ref().map_or("", |p| &p.0), key.mode.name());
             self.wallpaper.applied = Some(key);
+            // the screen-sized buffers are done with: don't sit on their memory
+            let _ = self.conn.flush();
+            crate::draw::trim_heap();
         }
     }
 
@@ -386,6 +424,104 @@ impl Core {
         let _ = self.conn.delete_property(self.root, a._XROOTPMAP_ID);
         let _ = self.conn.delete_property(self.root, a.ESETROOT_PMAP_ID);
         self.free_wallpaper_pixmap();
+        self.wallpaper.shown = NONE;
+        self.set_glass(Glass::solid(color));
+    }
+
+    /// The wallpaper is being configured: what is on the root now may be
+    /// replaced, what another program puts there later may not.
+    pub fn wallpaper_configured(&mut self) {
+        self.wallpaper.before = self.root_pixmap();
+    }
+
+    /// The pixmap advertised as the wallpaper.
+    fn root_pixmap(&self) -> Pixmap {
+        self.conn
+            .get_property(false, self.root, self.atoms._XROOTPMAP_ID, AtomEnum::PIXMAP, 0, 1)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| r.value32().and_then(|mut v| v.next()))
+            .unwrap_or(NONE)
+    }
+
+    /// `_XROOTPMAP_ID` changed: if another program set a wallpaper, the glass
+    /// shows that one.
+    pub fn wallpaper_changed(&mut self) {
+        let now = self.root_pixmap();
+        if now != self.wallpaper.shown {
+            self.adopt_wallpaper(now);
+        }
+    }
+
+    fn adopt_wallpaper(&mut self, pm: Pixmap) {
+        self.wallpaper.shown = pm;
+        let geom = (pm != NONE).then(|| self.conn.get_geometry(pm).ok()?.reply().ok()).flatten();
+        let glass = geom.and_then(|g| {
+            let px = self.wallpaper_pixels(Rect::new(0, 0, g.width as i32, g.height as i32))?;
+            Some(Glass::new(&px, g.width as usize, g.height as usize))
+        });
+        self.set_glass(glass.unwrap_or_else(|| Glass::solid(self.cfg.colors.bar_bg)));
+    }
+
+    /// New glass: everything drawn with it is drawn again.
+    fn set_glass(&mut self, glass: Glass) {
+        self.glass = glass;
+        self.redraw_surfaces();
+    }
+
+    /// Draws mlcde's own surfaces again (new wallpaper, colours or glass).
+    pub fn redraw_surfaces(&mut self) {
+        self.bar_back.clear();
+        self.dirty_bar = true;
+        self.notes.dirty = true;
+        self.zoom_new_backdrop();
+        if self.menu.is_some() {
+            self.draw_menu();
+        }
+    }
+
+    /// The wallpaper pixels at `r` of the screen, if there is a wallpaper image.
+    pub fn wallpaper_pixels(&self, r: Rect) -> Option<Vec<u32>> {
+        if self.wallpaper.shown == NONE {
+            return None;
+        }
+        crate::draw::read_pixels(&self.conn, self.wallpaper.shown, r)
+    }
+
+    /// Glass in one of the interface colours, with corners of `radius`.
+    pub fn pane(&self, tint: u32, radius: i32) -> crate::glass::Pane {
+        crate::glass::Pane { tint, opacity: self.cfg.glass, radius }
+    }
+
+    /// Names one of our popups for the compositor, which rounds it and gives
+    /// it a shadow. Before it is mapped.
+    pub fn mark_popup(&self, win: Window) {
+        let _ = self.conn.change_property8(
+            PropMode::REPLACE,
+            win,
+            AtomEnum::WM_CLASS,
+            AtomEnum::STRING,
+            b"mlcde-popup\0mlcde-popup\0",
+        );
+    }
+
+    /// Cuts the corners off a popup when no compositor rounds them.
+    pub fn round_popup(&self, win: Window, w: i32, h: i32) {
+        if self.comp.active.is_some() {
+            let _ = self.conn.shape_mask(shape::SO::SET, shape::SK::BOUNDING, win, 0, 0, NONE);
+            return;
+        }
+        let r = POPUP_RADIUS;
+        let mut rects = vec![Rectangle { x: 0, y: r as i16, width: w as u16, height: (h - 2 * r).max(0) as u16 }];
+        for y in 0..r {
+            let dy = r as f32 - y as f32 - 0.5;
+            let dx = (r as f32 - ((r * r) as f32 - dy * dy).max(0.0).sqrt()).round() as i32;
+            for yy in [y, h - 1 - y] {
+                rects.push(Rectangle { x: dx as i16, y: yy as i16, width: (w - 2 * dx).max(1) as u16, height: 1 });
+            }
+        }
+        let _ =
+            self.conn.shape_rectangles(shape::SO::SET, shape::SK::BOUNDING, ClipOrdering::UNSORTED, win, 0, 0, &rects);
     }
 
     fn free_wallpaper_pixmap(&mut self) {

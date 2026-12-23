@@ -1,7 +1,9 @@
 # mlcde
 
 A light desktop environment for X11 that you configure and script in Lua. It is
-written in Rust and is a single ~4 MB binary that uses about 7 MB of RAM.
+written in Rust and is a single 4.7 MB binary. A fresh session at 1920x1080,
+with the default wallpaper, uses about 8 MB of RAM (proportional set size); it
+grows to 10–20 MB once you open the launcher or change the wallpaper.
 
 It includes:
 
@@ -17,8 +19,8 @@ It includes:
   rules, Mod+drag to move or resize, and urgency hints.
 - **A status bar on each monitor.** Widgets are built in (`workspaces`,
   `layout`, `title`, `status`, and the tectonic `radar`:
-  `cam (1240, -320) · 3 here / 6 away ↖1 →3 ↓2`) or written in Lua, and can have timers, colors
-  and click handlers.
+  `3 here  6 away  1240, -320 ↖1 →3 ↓2`) or written in Lua, and can have
+  icons, timers, colours and click handlers.
 - **A system tray** (the `tray` widget) for nm-applet, Nextcloud, Steam,
   Discord and other apps that dock an icon (XEmbed). It shows on one
   monitor's bar (`bar.tray_monitor`). If another tray such as stalonetray is
@@ -37,11 +39,13 @@ It includes:
   `settings.lua`, re-applied at login and when you plug a monitor or device
   in, and scriptable through `de.output`, `de.input`, `de.audio`,
   `de.keyboard` and `de.power`. See [Settings](#settings).
+- **A frosted-glass look and eight built-in seamless wallpapers**, with no
+  compositor needed. See [Wallpaper](#wallpaper) and [Glass](#glass).
 - **Notifications**: a built-in `org.freedesktop.Notifications` daemon
   (popups in a corner, history on Mod+Shift+n, a Lua hook to filter or route
   them). It steps aside if dunst or another daemon is already running, and
   speaks D-Bus itself, without a D-Bus library.
-- **A dmenu-style menu** for the app launcher, window switcher, key-binding
+- **A search palette** (keyboard or mouse) for the app launcher, window switcher, key-binding
   help, session menu, or any list you build in Lua. The launcher (Mod+p)
   lists installed applications by name (`.desktop` files, honouring
   `NoDisplay`, `Hidden`, `TryExec`, `OnlyShowIn` and your language), then
@@ -80,8 +84,8 @@ Text is shaped with rustybuzz (ligatures, kerning, combining marks, Arabic
 and Indic scripts, emoji sequences), reordered for right-to-left scripts, and
 drawn with fallback fonts found through fontconfig, including colour emoji
 (e.g. Noto Color Emoji, loaded only once an emoji shows up). Shaping adds
-about 0.8 MB; `cargo build --release --no-default-features` leaves it out
-(3.3 MB) and draws glyph by glyph.
+about 0.6 MB; `cargo build --release --no-default-features` leaves it out
+(4.0 MB) and draws glyph by glyph.
 
 ## Configuration
 
@@ -100,11 +104,28 @@ de.config { gap = 10, bar = { position = "bottom" } }
 de.key("Mod+e", function() de.spawn("thunar") end, "file manager")
 ```
 
+If your config has an error, the error is shown in the bar and the default
+config is loaded instead, so you never lose your key bindings. Reload with
+**Mod+Shift+r**.
+
 ### Wallpaper
 
 ```lua
-de.config { background = "#1e1e2e" }                                  -- a colour
+de.config { wallpaper = "preset:aurora" }                             -- built in (the default)
 de.config { wallpaper = { path = "~/Pictures/wall.jpg", mode = "fill" } }  -- PNG or JPEG
+de.config { wallpaper = false, background = "#1e1e2e" }               -- just a colour
+```
+
+Built-in presets: `aurora`, `dusk`, `tide`, `dunes`, `nebula`, `silk`, `topo`
+and `mist`. They are computed at the size of your screen
+(0.2–0.4 s at 1080p, in the background), and they are
+seamless: each tile continues on every side, so a second monitor carries on
+where the first one ends. Pick one in `mlcde settings appearance`, or write
+them out as PNG tiles to use elsewhere:
+
+```sh
+mlcde wallpapers                        # list them
+mlcde wallpapers ~/Pictures 3840x2160   # one seamless PNG per preset
 ```
 
 Modes: `fill` (cover each monitor, cropping), `fit` (letterboxed in the
@@ -113,11 +134,34 @@ The image is drawn per monitor on a worker thread, put in a root pixmap and
 advertised in `_XROOTPMAP_ID`/`ESETROOT_PMAP_ID` for picom and
 pseudo-transparent terminals. It is redrawn only when the file, the config or
 the monitor layout changes; the decoded image isn't kept in memory. Set
-`background = false` and no wallpaper to keep one set by `feh`/`xwallpaper`.
+`background = false` and no wallpaper to keep one set by `feh`/`xwallpaper`;
+one they set later is kept too.
 
-If your config has an error, the error is shown in the bar and the default
-config is loaded instead, so you never lose your key bindings. Reload with
-**Mod+Shift+r**.
+### Glass
+
+The bar, the menus, the notifications, the zoom view and the settings app are
+drawn as frosted glass: a blurred, tinted view of the wallpaper (not of the
+windows in between, so it needs no compositor and costs nothing while idle).
+
+```lua
+de.config { glass = 0.62 }                 -- 0: clear ... 1 or false: solid colours
+de.config { bar = { style = "full" } }     -- one strip instead of floating islands
+```
+
+Menus also work with the mouse: click to pick, scroll, click outside to close.
+
+### Fullscreen
+
+- Windows that make themselves fullscreen as they open are not obeyed, except
+  games (Steam/Proton, Wine, SDL). `fullscreen_on_open` is `"games"`,
+  `"allow"` or `"deny"`. F11 and the like work as
+  usual in the window you are using.
+- One window per monitor is fullscreen: when another becomes fullscreen there,
+  the one before goes back to its normal place. Background apps can't take over.
+- A fullscreen window's dialogs and notifications are shown above it.
+- A window that opens by itself meanwhile is marked urgent and doesn't take
+  the keyboard. One you launch does.
+
 
 ### Default keys, tectonic mode (Mod = Super)
 
@@ -141,6 +185,9 @@ config is loaded instead, so you never lose your key bindings. Reload with
 | Mod+drag left/right | move/resize; on release the window becomes the anchor and the rest settles |
 | Mod+Shift+s / Mod+Shift+v | settings / quick settings (volume, sound output) |
 | Print / Shift+Print / Alt+Print | screenshot: region or window / whole screen / focused window (Control+Print: region to clipboard only) |
+| Mod+Shift+q / Mod+Shift+b | close window / toggle bar |
+| Mod+Shift+n / Mod+Ctrl+n | notification history / dismiss notifications |
+| Mod+Shift+x / Mod+Shift+r | lock the screen / reload the config |
 | Mod+Shift+e | session menu, including "switch mode" |
 
 ### Default keys, classic mode
@@ -153,12 +200,15 @@ config is loaded instead, so you never lose your key bindings. Reload with
 | Mod+space | swap focused window with master |
 | Mod+h / Mod+l | shrink/grow master |
 | Mod+i / Mod+d | more/fewer master windows |
-| Mod+t b m g c s / Mod+n | set layout / cycle layouts |
+| Mod+t, b, m, g, c, s / Mod+n | set layout / cycle layouts |
 | Mod+Shift+space / Mod+f | toggle floating / toggle fullscreen |
 | Mod+1..9 | view workspace; with Shift: move window there; with Ctrl: move it and follow |
 | Mod+, / Mod+. | focus prev/next monitor; add Shift to send the window there |
+| Mod+` / Mod+Left / Mod+Right | last / previous / next workspace |
 | Mod+Shift+q | close window |
 | Mod+Shift+b | toggle bar |
+| Mod+Shift+n / Mod+Ctrl+n | notification history / dismiss notifications |
+| Mod+Shift+x / Mod+Shift+r | lock the screen / reload the config |
 | Mod+o / Mod+scroll | exposé: every workspace at a glance (drag windows between them) |
 | Mod+Shift+s / Mod+Shift+v | settings / quick settings |
 | Mod+Shift+e | session menu (reload, settings, quit, lock, suspend, power) |
@@ -250,10 +300,12 @@ de.on("zoom", function(scale) ... end)     -- 1.0 when the view closes
 mlcde has a built-in OpenGL compositor. It is off by default; turn it on with
 
 ```lua
-de.config { compositor = { backend = "gl", vsync = true, unredirect_fullscreen = true } }
+de.config { compositor = { backend = "gl", vsync = true, unredirect_fullscreen = true,
+                           corner_radius = 12, shadows = true } }
 ```
 
-It redirects all windows, draws them through GLX with
+It gives windows rounded corners (`corner_radius`, 0 for square ones) and soft
+shadows (`shadows`). It redirects all windows, draws them through GLX with
 `GLX_EXT_texture_from_pixmap` (no copies), repaints only when XDamage reports
 a change, and VSyncs its frames. A window covering the whole screen in
 fullscreen (a game, a video) suspends compositing until it leaves, and so
@@ -262,8 +314,9 @@ does a fullscreen or focused window that asks for it with
 that sets it to 2 keeps being composited even fullscreen. If anything
 is missing (no GLX, no texture_from_pixmap, another compositor such as picom
 running) mlcde says so in the bar and carries on without one.
-`de.compositor.info()` returns `{ active, suspended, renderer, frames, error }`. It can also be switched on, with its VSync and
-fullscreen options, in `mlcde settings appearance`. The wallpaper (or any
+`de.compositor.info()` returns `{ active, suspended, renderer, frames, error }`. It can also be
+switched on in `mlcde settings appearance`, with its VSync, fullscreen, corner
+and shadow options. The wallpaper (or any
 `_XROOTPMAP_ID` another tool sets) is drawn under the windows.
 
 The compositor runs in a process of its own (`mlcde-comp` in `ps`, a
@@ -279,7 +332,7 @@ GPU the X server runs on.
 
 Cost: about 200 KB of binary. Memory depends on the GL driver, not on mlcde,
 and is all in the child process, so `ps` or `smem` show it separately:
-expect 25–50 MB (proportional set size; Mesa and NVIDIA load their whole
+expect 25–50 MB (proportional set size; 29 MB on an RTX 4050 at 1080p; Mesa and NVIDIA load their whole
 driver into the process), much of it library pages shared with every other
 GL program.
 
@@ -309,8 +362,8 @@ layout saved by `mlcde settings` under the old names no longer applies: set it
 again (refresh rate included). Delete the file to go back to Intel-primary,
 which is better for battery life.
 
-Visual effects (rounded corners, blur, shadows, fades) are planned for a
-separate `--features kast` build (issue #27).
+Blur behind windows and fades are planned for a separate `--features kast`
+build (issue #27).
 
 ## Game mode
 
@@ -380,7 +433,8 @@ whatever it can do, your init.lua can do too.
 - **Sound** (PulseAudio or PipeWire through `pactl`): output and input device,
   volume and mute, per-application volume.
 - **Mouse & touchpad** (libinput properties through XInput2): pointer speed,
-  acceleration profile, natural scrolling, tap to click, disable while typing,
+  acceleration profile, natural scrolling, tap to click, disable while typing
+  (turn it off if the touchpad seems dead while you hold keys, as in games),
   left-handed, middle-button emulation.
 - **Monitors** (RandR): drag to arrange, resolution, refresh rate, rotation,
   primary, on/off. Apply shows "Keep these settings?" and mlcde itself reverts
@@ -388,8 +442,8 @@ whatever it can do, your init.lua can do too.
   monitors, so the laptop alone and the laptop at the desk each get their own.
 - **Keyboard**: layouts and variants, the layout switch key, what Caps Lock
   does, key repeat delay and rate.
-- **Appearance**: font, colors, borders, gaps, bar, tectonic and zoom options,
-  applied live.
+- **Appearance**: wallpaper gallery, glass, font, colors, borders, gaps, bar,
+  compositor, tectonic and zoom options, applied live.
 - **Power & screen**: blank and turn off the screen after a while, and lock
   after a while (mlcde watches idle time and runs the lock command; empty
   means the first installed locker: xsecurelock, i3lock, slock, xlock, or a
@@ -493,7 +547,7 @@ de.toggle_mode()
 
 de.bar.widget{ name=, text=, update=fn, interval=secs, on_click=fn(button) }
 de.bar.set(name, value)  de.bar.update(name)  de.bar.toggle()
-   -- a value is a "string", {text=, fg=, bg=}, or a list of those
+   -- a value is a "string", {text=, icon=, fg=, bg=}, or a list of those
 de.menu{ prompt=, items={...}, on_select=fn(text, index), on_cancel=fn, allow_custom=bool }
 de.launcher{terminal=, commands=false}  de.window_switcher()  de.keys_help()  de.choose(prompt, {label = fn|cmd})
 de.rule{ match={class=, instance=, title=}, workspace=, floating=, fullscreen=, center=, geometry=, follow=, callback= }
@@ -590,6 +644,11 @@ Attach `mlcde.log` (and `crash.log` if there is one) to bug reports.
 | `src/app.rs` | main loop (`poll` on X + IPC + timers), runs queued Lua work, layout passes |
 | `src/lua_api.rs` | the `de` module |
 | `src/bar.rs`, `src/menu.rs`, `src/draw.rs` | bar, menu, software text rendering (ab_glyph) |
+| `src/glass.rs`, `src/icons.rs` | frosted-glass panes and line icons (unit tested) |
+| `src/wallpaper.rs`, `src/scenery.rs` | wallpaper files, built-in seamless presets (unit tested) |
+| `src/fullscreen.rs` | who may be fullscreen, stacking and focus around it |
+| `src/notify.rs`, `src/tray.rs`, `src/shot.rs` | notifications, system tray, screenshots |
+| `src/compositor.rs`, `src/comp_proc.rs` | the OpenGL compositor and its process |
 | `src/layout.rs` | built-in layouts + gap logic (unit tested) |
 | `src/world/space.rs`, `anim.rs` | world model: camera, bookmarks, easing (unit tested) |
 | `src/world/tectonic.rs` | collision solver and free-spot placement (pure, unit tested) |
@@ -629,7 +688,8 @@ cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 
 Integration tests (`tests/xvfb.rs`) start their own Xvfb and run mlcde in a
 private HOME: windows opening and closing, menus, a mode-switch round trip,
-restart in place, monitors coming and going. They need Xvfb:
+restart in place, monitors coming and going, fullscreen on one and two
+monitors. They need Xvfb:
 
 ```sh
 cargo test --features xtest --test xvfb

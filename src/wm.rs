@@ -132,6 +132,8 @@ pub enum Signal {
 
 #[derive(Clone, Debug, Default)]
 pub struct Segment {
+    /// A built-in icon before the text (see icons.rs).
+    pub icon: Option<String>,
     pub text: String,
     pub fg: Option<u32>,
     pub bg: Option<u32>,
@@ -189,6 +191,12 @@ pub struct Client {
     /// `_NET_WM_BYPASS_COMPOSITOR` (#40): 0 no preference, 1 please
     /// unredirect me (games, video), 2 keep compositing me.
     pub bypass: u32,
+    pub managed_at: Instant,
+    /// Tectonic mode: the monitor it is fullscreen on (the camera may move away
+    /// from where the window is in the world).
+    pub fs_mon: usize,
+    /// When it became fullscreen: the newest wins its monitor.
+    pub fs_at: Instant,
     /// The client answers `_NET_WM_PING`; when the last ping was sent and
     /// not yet answered.
     pub ping: bool,
@@ -309,6 +317,12 @@ pub struct Core {
 
     pub cfg: Config,
     pub font: Font,
+    /// For titles (notifications).
+    pub bold: Font,
+    /// What mlcde's own surfaces show through (see glass.rs).
+    pub glass: crate::glass::Glass,
+    /// The wallpaper right behind each bar: (pixmap, place, pixels).
+    pub bar_back: std::collections::HashMap<usize, (Pixmap, Rect, Vec<u32>)>,
     pub clients: HashMap<Window, Client>,
     pub workspaces: Vec<Workspace>,
     pub monitors: Vec<Monitor>,
@@ -336,6 +350,10 @@ pub struct Core {
     pub dirty_grabs: bool,
     pub pending_map: Vec<Window>,
     pub pending_focus: Option<Window>,
+    /// The last key binding, menu choice or bar click, and the last program
+    /// started because of one (see fullscreen.rs).
+    pub input_at: Option<Instant>,
+    pub launched_at: Option<Instant>,
     pub drag: Option<Drag>,
     pub menu: Option<crate::menu::Menu>,
     pub zoom: Option<crate::zoom::ZoomView>,
@@ -521,6 +539,9 @@ impl Core {
 
         let cfg = Config::default();
         let font = Font::load(&cfg.fonts, cfg.font_size)?;
+        // (load_font replaces it once the config ran)
+        let bold = Font::load(&cfg.fonts, cfg.font_size)?;
+        let bar_bg = cfg.colors.bar_bg;
         let thumbs = crate::thumbs::Thumbs::probe(&conn, &screen);
         let mut core = Core {
             conn,
@@ -535,6 +556,9 @@ impl Core {
             cursor,
             cfg,
             font,
+            bold,
+            glass: crate::glass::Glass::solid(bar_bg),
+            bar_back: Default::default(),
             clients: HashMap::new(),
             workspaces: vec![],
             monitors: vec![],
@@ -566,6 +590,8 @@ impl Core {
             dirty_grabs: true,
             pending_map: vec![],
             pending_focus: None,
+            input_at: None,
+            launched_at: None,
             drag: None,
             menu: None,
             zoom: None,
@@ -707,6 +733,16 @@ impl Core {
             Ok(f) => self.font = f,
             Err(e) => self.report_error(format!("font: {e}")),
         }
+        let fonts = &self.cfg.fonts;
+        let names: Vec<String> = fonts
+            .iter()
+            .filter(|f| !f.contains('/'))
+            .map(|f| format!("{f}:bold"))
+            .chain(fonts.iter().cloned())
+            .collect();
+        if let Ok(f) = Font::load(&names, self.cfg.font_size) {
+            self.bold = f;
+        }
         self.dirty_bar = true;
     }
 
@@ -728,8 +764,21 @@ impl Core {
         } else if self.cfg.bar.height > 0 {
             self.cfg.bar.height as i32
         } else {
-            self.font.height + 8
+            self.font.height + if self.cfg.bar.floating { 16 } else { 10 }
         }
+    }
+
+    /// Top and height of the islands inside the bar window.
+    pub fn bar_island(&self) -> (i32, i32) {
+        let h = self.bar_height();
+        if !self.cfg.bar.floating {
+            return (0, h);
+        }
+        // a low bar gives up its margin before its content
+        let m = ((h - self.font.height - 6) / 2).clamp(0, 5);
+        // nearer to the windows than to the screen edge: they have a gap of their own
+        let inner = h - m - m / 2;
+        (if self.cfg.bar.top { m } else { m / 2 }, inner)
     }
 
     pub fn update_monitors(&mut self) {
@@ -897,7 +946,7 @@ impl Core {
         }
     }
 
-    fn prop32(&self, win: Window, atom: Atom, len: u32) -> Vec<u32> {
+    pub fn prop32(&self, win: Window, atom: Atom, len: u32) -> Vec<u32> {
         self.conn
             .get_property(false, win, atom, AtomEnum::ANY, 0, len)
             .ok()
@@ -1193,6 +1242,9 @@ impl Core {
             pre_max: None,
             pid: self.prop32(win, self.atoms._NET_WM_PID, 1).first().copied(),
             bypass: self.prop32(win, self.atoms._NET_WM_BYPASS_COMPOSITOR, 1).first().copied().unwrap_or(0),
+            managed_at: Instant::now(),
+            fs_mon: mi,
+            fs_at: Instant::now(),
             ping: info.protocols.contains(&self.atoms._NET_WM_PING),
             ping_sent: None,
             net_state: info.net_state.clone(),
@@ -1240,7 +1292,7 @@ impl Core {
         self.grab_buttons(win, false);
         self.update_client_list();
         if info.net_state.contains(&self.atoms._NET_WM_STATE_FULLSCREEN) {
-            self.set_fullscreen(win, true);
+            self.fullscreen_request(win, true, true);
         }
         if info.urgent || info.net_state.contains(&self.atoms._NET_WM_STATE_DEMANDS_ATTENTION) {
             self.set_urgent(win, true);
@@ -1441,6 +1493,11 @@ impl Core {
             let ws = self.cur_ws();
             self.workspaces.get(ws).and_then(|w| w.history.last().or(w.clients.first()).copied())
         });
+        self.set_focus(win);
+    }
+
+    /// Focuses exactly `win`; None: no window.
+    fn set_focus(&mut self, win: Option<Window>) {
         if win != self.focused && !self.focus_by_pointer && self.cfg.focus_follows_mouse {
             // where the pointer is now, so a crossing without movement doesn't undo this
             self.enter_at =
@@ -1457,6 +1514,9 @@ impl Core {
         }
         let changed = self.focused != win;
         self.focused = win;
+        if changed && self.clients.values().any(|c| c.fullscreen) {
+            self.dirty_layout = true; // which fullscreen window is in front may change
+        }
         match win {
             Some(w) => {
                 self.set_urgent(w, false);
@@ -1599,7 +1659,13 @@ impl Core {
             return;
         }
         self.mon = (self.mon as i32 + delta).rem_euclid(n) as usize;
-        self.focused_none_on_monitor();
+        if self.tectonic() {
+            // stay there even if it is empty, rather than go back to a window elsewhere
+            self.set_focus(self.last_focused_on(self.mon));
+        } else {
+            self.focus(None);
+        }
+        self.dirty_bar = true;
         let (cx, cy) = self.monitors[self.mon].rect.center();
         let _ = self.conn.warp_pointer(NONE, self.root, 0, 0, 0, 0, cx as i16, cy as i16);
     }
@@ -1649,6 +1715,7 @@ impl Core {
         }
         let old = c.ws;
         c.ws = ws;
+        c.fs_at = Instant::now();
         let w = &mut self.workspaces[old];
         w.clients.retain(|&x| x != win);
         w.history.retain(|&x| x != win);
@@ -1697,7 +1764,13 @@ impl Core {
     }
 
     pub fn set_fullscreen(&mut self, win: Window, fs: bool) {
+        if self.clients.get(&win).is_none_or(|c| c.fullscreen == fs) {
+            return;
+        }
+        let mi = self.win_monitor(win).unwrap_or(self.mon);
         let Some(c) = self.clients.get_mut(&win) else { return };
+        c.fs_mon = mi;
+        c.fs_at = Instant::now();
         c.fullscreen = fs;
         self.set_net_state(win, self.atoms._NET_WM_STATE_FULLSCREEN, fs);
         self.dirty_layout = true;
@@ -1975,7 +2048,8 @@ impl Core {
             }
         }
 
-        // Stacking: tiled < bars < floating (focused last) < fullscreen < zoom view < menu
+        // Stacking: tiled < bars < floating (focused last) < fullscreen < popups < zoom view < menu
+        // (see fullscreen.rs for which fullscreen windows are in front)
         if let Some(f) = self.focused
             && floats.contains(&f)
         {
@@ -1984,13 +2058,13 @@ impl Core {
         }
         let bars: Vec<Window> = self.monitors.iter().map(|m| m.bar).filter(|&b| b != NONE).collect();
         let menu = self
-            .zoom
-            .as_ref()
-            .map(|z| z.win)
+            .notify_windows()
             .into_iter()
+            .chain(self.zoom.as_ref().map(|z| z.win))
             .chain(self.menu.as_ref().map(|m| m.win))
             .chain(self.picker.as_ref().map(|p| p.win));
-        let order: Vec<Window> = stack.into_iter().chain(bars).chain(floats).chain(fulls).collect();
+        let (back, top) = self.stack_fullscreen(fulls, &mut floats);
+        let order: Vec<Window> = back.into_iter().chain(stack).chain(bars).chain(floats).chain(top).collect();
         for w in self.apply_above_below(order).into_iter().chain(menu) {
             let _ = self.conn.configure_window(w, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
         }
@@ -2058,7 +2132,11 @@ impl Core {
         if let Some(w) = self.pending_focus.take()
             && self.is_visible(w)
         {
-            self.focus(Some(w));
+            if self.may_focus_new(w) {
+                self.focus(Some(w));
+            } else {
+                self.set_urgent(w, true);
+            }
         }
     }
 
@@ -2215,7 +2293,9 @@ impl Core {
                 }
             }
             Event::MotionNotify(e) => {
-                if self.picker.as_ref().is_some_and(|p| p.win == e.event) {
+                if self.menu.as_ref().is_some_and(|m| m.win == e.event) {
+                    self.menu_motion(e.event_x as i32, e.event_y as i32);
+                } else if self.picker.as_ref().is_some_and(|p| p.win == e.event) {
                     self.picker_motion(e.root_x as i32, e.root_y as i32);
                 } else if self.zoom.as_ref().is_some_and(|z| z.win == e.event) {
                     self.zoom_motion(e.event_x as i32, e.event_y as i32);
@@ -2275,8 +2355,12 @@ impl Core {
                 let state = keys::clean_state(e.state, self.numlock);
                 let sym = self.keymap.keysym(e.detail, 0);
                 if let Some(k) = self.keys.iter().find(|k| k.mods == state && k.sym == sym) {
+                    self.input_at = Some(Instant::now());
                     self.signals.push_back(Signal::Call(k.func.clone(), vec![]));
                 }
+            }
+            Event::PropertyNotify(e) if e.window == self.root && e.atom == self.atoms._XROOTPMAP_ID => {
+                self.wallpaper_changed();
             }
             Event::PropertyNotify(e) => {
                 if !self.clip_property(&e) {
@@ -2449,12 +2533,16 @@ impl Core {
             self.picker_press(e.root_x as i32, e.root_y as i32, e.detail);
             return;
         }
-        if self.menu.is_some() {
+        if let Some(m) = &self.menu {
+            if m.win == e.event {
+                self.menu_press(e.event_x as i32, e.event_y as i32, e.detail);
+            }
             return;
         }
         // Bar click
         if let Some(mi) = self.monitors.iter().position(|m| m.bar == e.event) {
             self.mon = mi;
+            self.input_at = Some(Instant::now());
             self.bar_click(mi, e.event_x as i32, e.detail);
             return;
         }
@@ -2648,7 +2736,7 @@ impl Core {
                     _ => continue,
                 };
                 if atom == fs {
-                    self.set_fullscreen(e.window, new);
+                    self.fullscreen_request(e.window, new, false);
                 } else if atom == attention {
                     self.set_urgent(e.window, new);
                 } else if atom == above || atom == below {

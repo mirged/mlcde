@@ -50,11 +50,16 @@ de.config {
   smart_gaps = false,
   focus_follows_mouse = true,
   click_to_focus = true,
+  fullscreen_on_open = "games",   -- windows that open fullscreen by themselves: "allow" | "games" | "deny"
   focus_stealing = "urgent",      -- apps asking for focus: "allow" | "urgent" (mark it) | "deny"
   font = { "sans", "monospace" }, -- fontconfig names or file paths; later ones are fallbacks
   font_size = 14,                 -- pixels
   background = "#1e1e2e",          -- desktop colour; false: leave the root window alone (feh & co.)
-  -- wallpaper = { path = "~/Pictures/wall.jpg", mode = "fill" },  -- PNG/JPEG; fill|fit|stretch|center|tile
+  -- Built in and seamless: "preset:aurora", dusk, tide, dunes, nebula, silk, topo, mist.
+  -- Or your own PNG/JPEG: { path = "~/Pictures/wall.jpg", mode = "fill" }  (fill|fit|stretch|center|tile);
+  -- false: none, just the colour above.
+  wallpaper = "preset:aurora",
+  glass = 0.62,                   -- bar, menus, popups: 0 = clear glass ... 1 = solid colour
   notifications = {                -- built-in notification daemon (off if dunst & co. already run)
     enabled = true, timeout = 5, width = 360, position = "top_right", max_visible = 5,
   },
@@ -68,13 +73,14 @@ de.config {
   bar = {
     enabled = true,
     position = "top",
+    style = "floating",           -- "floating" = rounded glass islands, "full" = one strip
     height = 0,                   -- 0 = fit font
-    padding = 8,
+    padding = 9,
     left = tectonic and { "radar" } or { "workspaces", "layout" },  -- radar: camera + where windows are
     center = { "title" },
     right = { "status", "tray", "volume", "cpu", "mem", "battery", "clock" },  -- tray: app icons
     tray_monitor = 1,             -- which monitor's bar shows the tray
-    tray_icon_size = 0,           -- 0 = bar height - 4
+    tray_icon_size = 0,           -- 0 = fit the bar
     separator = "",
     hide_empty_workspaces = false,
   },

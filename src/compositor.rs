@@ -113,6 +113,9 @@ unsafe extern "C" fn on_xerror(_: *mut Display, e: *mut xlib::XErrorEvent) -> c_
 pub struct Options {
     pub vsync: bool,
     pub unredirect_fullscreen: bool,
+    /// Corner radius of windows (0: square).
+    pub radius: u16,
+    pub shadows: bool,
 }
 
 /// A texture-from-pixmap binding for one window's current contents.
@@ -124,6 +127,13 @@ struct Bound {
     rgba: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kind {
+    Managed,
+    Popup,
+    Other,
+}
+
 struct CWin {
     x: i32,
     y: i32,
@@ -132,6 +142,9 @@ struct CWin {
     bw: i32,
     mapped: bool,
     input_only: bool,
+    /// Managed windows and mlcde's own popups are rounded and cast a shadow;
+    /// the bar, tooltips and applications' menus are left as they are.
+    kind: Kind,
     depth: u8,
     damage: Option<u32>,
     damaged: bool,
@@ -159,6 +172,10 @@ struct Program {
     flip: Option<glow::UniformLocation>,
     opaque: Option<glow::UniformLocation>,
     alpha: Option<glow::UniformLocation>,
+    size: Option<glow::UniformLocation>,
+    radius: Option<glow::UniformLocation>,
+    border: Option<glow::UniformLocation>,
+    shadow: Option<glow::UniformLocation>,
 }
 
 pub struct Compositor {
@@ -178,6 +195,10 @@ pub struct Compositor {
     cm_atom: Atom,
     owner: Window,
     size: (i32, i32),
+    radius: f32,
+    shadows: bool,
+    /// Windows that fill a monitor are neither rounded nor shadowed.
+    monitors: Vec<(i32, i32, i32, i32)>,
     wins: HashMap<Window, CWin>,
     /// Bottom to top.
     order: Vec<Window>,
@@ -284,6 +305,9 @@ impl Compositor {
             cm_atom,
             owner,
             size: (sw, sh),
+            radius: opts.radius as f32,
+            shadows: opts.shadows,
+            monitors: vec![],
             wins: HashMap::new(),
             order: vec![],
             dirty: true,
@@ -298,6 +322,7 @@ impl Compositor {
                 .map_or(NONE, |r| r.atom),
         };
         // existing windows, bottom to top
+        c.read_monitors(conn);
         if let Ok(Ok(tree)) = conn.query_tree(root).map(|c| c.reply()) {
             for w in tree.children {
                 if w != overlay {
@@ -343,6 +368,38 @@ impl Compositor {
         let _ = conn.flush();
     }
 
+    fn kind_of(&self, conn: &RustConnection, w: Window, override_redirect: bool) -> Kind {
+        if !override_redirect {
+            return Kind::Managed;
+        }
+        let class = conn
+            .get_property(false, w, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 16)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.value)
+            .unwrap_or_default();
+        if class.starts_with(b"mlcde-popup\0") { Kind::Popup } else { Kind::Other }
+    }
+
+    fn read_monitors(&mut self, conn: &RustConnection) {
+        use x11rb::protocol::randr::ConnectionExt as _;
+        let r = conn.randr_get_monitors(self.root, true).ok().and_then(|c| c.reply().ok());
+        self.monitors = r
+            .map(|r| r.monitors.iter().map(|m| (m.x as i32, m.y as i32, m.width as i32, m.height as i32)).collect())
+            .filter(|v: &Vec<_>| !v.is_empty())
+            .unwrap_or_else(|| vec![(0, 0, self.size.0, self.size.1)]);
+    }
+
+    /// Radius and shadow of a window, None if it is drawn as it is.
+    fn dressed(&self, c: &CWin) -> Option<f32> {
+        let r = c.outer();
+        match c.kind {
+            Kind::Popup => Some(crate::wallpaper::POPUP_RADIUS as f32),
+            Kind::Managed if !self.monitors.contains(&r) => Some(self.radius),
+            _ => None,
+        }
+    }
+
     fn add(&mut self, conn: &RustConnection, w: Window) {
         if self.wins.contains_key(&w) {
             return;
@@ -370,6 +427,7 @@ impl Compositor {
                 bw: g.border_width as i32,
                 mapped: a.map_state == MapState::VIEWABLE,
                 input_only,
+                kind: self.kind_of(conn, w, a.override_redirect),
                 depth: g.depth,
                 damage,
                 damaged: true,
@@ -424,7 +482,10 @@ impl Compositor {
                 }
             }
             Event::MapNotify(e) if e.event == root => {
+                // (class and override-redirect may be set after creation)
+                let kind = self.kind_of(conn, e.window, e.override_redirect);
                 if let Some(c) = self.wins.get_mut(&e.window) {
+                    c.kind = kind;
                     c.mapped = true;
                     c.damaged = true;
                     self.dirty = true;
@@ -440,6 +501,7 @@ impl Compositor {
             Event::ConfigureNotify(e) if e.event == root => {
                 if e.window == root {
                     self.size = (e.width as i32, e.height as i32);
+                    self.read_monitors(conn);
                     self.dirty = true;
                     return;
                 }
@@ -657,13 +719,36 @@ impl Compositor {
                 gl.uniform_4_f32(p.rect.as_ref(), 0.0, 0.0, *ww as f32, *wh as f32);
                 gl.uniform_1_f32(p.flip.as_ref(), if b.y_inverted { 0.0 } else { 1.0 });
                 gl.uniform_1_f32(p.opaque.as_ref(), 1.0);
+                gl.uniform_1_f32(p.radius.as_ref(), 0.0);
+                gl.uniform_1_f32(p.border.as_ref(), 0.0);
+                gl.uniform_1_f32(p.shadow.as_ref(), 0.0);
                 gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
             }
             for w in &order {
                 let Some(c) = self.wins.get(w) else { continue };
                 let Some(b) = c.bound.as_ref().filter(|_| c.mapped) else { continue };
                 let (x, y, ow, oh) = c.outer();
+                let dress = self.dressed(c);
+                let rad = dress.unwrap_or(0.0).min(ow.min(oh) as f32 / 2.0);
+                gl.uniform_2_f32(p.size.as_ref(), ow as f32, oh as f32);
+                gl.uniform_1_f32(p.radius.as_ref(), rad);
                 gl.bind_texture(glow::TEXTURE_2D, Some(b.tex));
+                // (a window with an alpha channel may draw its own shadow)
+                if self.shadows && dress.is_some() && c.depth != 32 {
+                    let (s, dy) = (SHADOW, SHADOW / 4.0);
+                    gl.uniform_1_f32(p.shadow.as_ref(), s);
+                    gl.uniform_4_f32(
+                        p.rect.as_ref(),
+                        x as f32 - s,
+                        y as f32 - s + dy,
+                        ow as f32 + 2.0 * s,
+                        oh as f32 + 2.0 * s,
+                    );
+                    gl.uniform_1_f32(p.flip.as_ref(), 0.0);
+                    gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+                }
+                gl.uniform_1_f32(p.shadow.as_ref(), 0.0);
+                gl.uniform_1_f32(p.border.as_ref(), if rad > 0.0 { c.bw as f32 } else { 0.0 });
                 gl.uniform_4_f32(p.rect.as_ref(), x as f32, y as f32, ow as f32, oh as f32);
                 gl.uniform_1_f32(p.flip.as_ref(), if b.y_inverted { 0.0 } else { 1.0 });
                 gl.uniform_1_f32(p.opaque.as_ref(), if b.rgba && c.depth == 32 { 0.0 } else { 1.0 });
@@ -903,6 +988,10 @@ impl Gl {
                 flip: u("flip"),
                 opaque: u("opaque"),
                 alpha: u("alpha"),
+                size: u("size"),
+                radius: u("radius"),
+                border: u("border"),
+                shadow: u("shadow"),
             };
             if core {
                 let v = gl.create_vertex_array().map_err(|e| gl_err(&e))?;
@@ -919,27 +1008,52 @@ impl Gl {
     }
 }
 
+/// How far shadows reach, pixels.
+const SHADOW: f32 = 28.0;
+
 const VS_330: &str = "#version 330 core
 layout(location = 0) in vec2 p;
 uniform vec4 rect;
 uniform vec2 screen;
 uniform float flip;
 out vec2 uv;
+out vec2 pos;
 void main() {
     vec2 px = rect.xy + p * rect.zw;
     gl_Position = vec4(px.x / screen.x * 2.0 - 1.0, 1.0 - px.y / screen.y * 2.0, 0.0, 1.0);
     uv = vec2(p.x, mix(p.y, 1.0 - p.y, flip));
+    pos = p;
 }";
 
 const FS_330: &str = "#version 330 core
 in vec2 uv;
+in vec2 pos;
 uniform sampler2D tex;
 uniform float opaque;
 uniform float alpha;
+uniform vec2 size;
+uniform float radius;
+uniform float border;
+uniform float shadow;
 out vec4 color;
 void main() {
+    vec2 at = pos * (size + 2.0 * shadow);
+    // signed distance to the rounded outline of the window
+    vec2 q = abs(at - shadow - size * 0.5) - size * 0.5 + radius;
+    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;
+    if (shadow > 0.0) {
+        float k = clamp(1.0 - max(d, 0.0) / shadow, 0.0, 1.0);
+        color = vec4(0.0, 0.0, 0.0, 0.42 * k * k * k);
+        return;
+    }
     vec4 c = texture(tex, uv);
+    if (radius > 0.0) {
+        // the X border has square corners: draw it along the rounded edge
+        float ring = clamp(d + border + 0.5, 0.0, 1.0) * step(0.5, border);
+        c = mix(c, vec4(texture(tex, vec2(0.5, 0.5 * border / size.y)).rgb, 1.0), ring);
+    }
     if (opaque > 0.5) c.a = 1.0;
+    if (radius > 0.0) c *= clamp(0.5 - d, 0.0, 1.0);
     color = c * alpha;
 }";
 
@@ -949,20 +1063,42 @@ uniform vec4 rect;
 uniform vec2 screen;
 uniform float flip;
 varying vec2 uv;
+varying vec2 pos;
 void main() {
     vec2 px = rect.xy + p * rect.zw;
     gl_Position = vec4(px.x / screen.x * 2.0 - 1.0, 1.0 - px.y / screen.y * 2.0, 0.0, 1.0);
     uv = vec2(p.x, mix(p.y, 1.0 - p.y, flip));
+    pos = p;
 }";
 
 const FS_110: &str = "#version 110
 varying vec2 uv;
+varying vec2 pos;
 uniform sampler2D tex;
 uniform float opaque;
 uniform float alpha;
+uniform vec2 size;
+uniform float radius;
+uniform float border;
+uniform float shadow;
 void main() {
+    vec2 at = pos * (size + 2.0 * shadow);
+    // signed distance to the rounded outline of the window
+    vec2 q = abs(at - shadow - size * 0.5) - size * 0.5 + radius;
+    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;
+    if (shadow > 0.0) {
+        float k = clamp(1.0 - max(d, 0.0) / shadow, 0.0, 1.0);
+        gl_FragColor = vec4(0.0, 0.0, 0.0, 0.42 * k * k * k);
+        return;
+    }
     vec4 c = texture2D(tex, uv);
+    if (radius > 0.0) {
+        // the X border has square corners: draw it along the rounded edge
+        float ring = clamp(d + border + 0.5, 0.0, 1.0) * step(0.5, border);
+        c = mix(c, vec4(texture2D(tex, vec2(0.5, 0.5 * border / size.y)).rgb, 1.0), ring);
+    }
     if (opaque > 0.5) c.a = 1.0;
+    if (radius > 0.0) c *= clamp(0.5 - d, 0.0, 1.0);
     gl_FragColor = c * alpha;
 }";
 
@@ -1096,8 +1232,7 @@ fn run_thread(
     };
     let _ = tx.send(Ok(c.renderer.clone()));
     // GL setup (shader compiles) frees a lot of scratch memory: give it back.
-    // SAFETY: plain glibc call.
-    unsafe { libc::malloc_trim(0) };
+    crate::draw::trim_heap();
     let xfd = conn.stream().as_raw_fd();
     while !stop.load(Ordering::Relaxed) {
         loop {
@@ -1151,7 +1286,13 @@ pub struct State {
 
 impl Core {
     fn comp_options(&self) -> Options {
-        Options { vsync: self.cfg.compositor.vsync, unredirect_fullscreen: self.cfg.compositor.unredirect_fullscreen }
+        let c = &self.cfg.compositor;
+        Options {
+            vsync: c.vsync,
+            unredirect_fullscreen: c.unredirect_fullscreen,
+            radius: c.corner_radius,
+            shadows: c.shadows,
+        }
     }
 
     /// Starts, stops or suspends the compositor to match the config and the
@@ -1199,6 +1340,7 @@ impl Core {
                 self.comp.active = Some(h);
                 self.comp.started_with = Some(key);
                 self.thumbs.external_redirect = true;
+                self.notes.dirty = true; // it rounds popups from now on
             }
             Err(e) => {
                 self.report_error(format!("{e}; running without a compositor"));
@@ -1212,6 +1354,7 @@ impl Core {
             h.stop();
             self.comp.started_with = None;
             self.thumbs.external_redirect = false;
+            self.notes.dirty = true;
             crate::log::info!("compositor", "off");
         }
     }

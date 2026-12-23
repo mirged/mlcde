@@ -58,12 +58,8 @@ end
 
 local q = function(s) return de.util.shell_quote(s) end
 
-local have_cache = {}
 function de.util.have(cmd)
-  if have_cache[cmd] == nil then
-    have_cache[cmd] = de.util.read("command -v " .. q(cmd)) ~= ""
-  end
-  return have_cache[cmd]
+  return de.util.read("command -v " .. q(cmd)) ~= ""
 end
 
 ------------------------------------------------------------------------
@@ -177,7 +173,7 @@ function de.keyboard.get()
   local x = de.util.read("setxkbmap -query")
   local r = de.util.read("LC_ALL=C xset q")
   return {
-    layouts = x:match("layout:%s*(%S+)") or "us",
+    layouts = x:match("layout:%s*(%S+)") or "unknown",
     variants = x:match("variant:%s*(%S+)") or "",
     options = x:match("options:%s*(%S+)") or "",
     repeat_delay = tonumber(r:match("repeat delay:%s*(%d+)")),
@@ -601,12 +597,20 @@ end
 function S.open(panel)
   for _, c in ipairs(de.clients()) do
     if c.class == "Mlcde-settings" then
+      if panel then S._pending_panel = panel end
       c:focus()
       return
     end
   end
   local exe = de.util.exe() or "mlcde"
   de.spawn(q(exe) .. " settings" .. (panel and (" " .. q(panel)) or ""))
+end
+
+--- Takes the panel requested by S.open while the window was already open.
+function S.take_panel()
+  local p = S._pending_panel
+  S._pending_panel = nil
+  return p
 end
 
 -- Called by mlcde after init.lua ran.
@@ -652,8 +656,8 @@ function de.widgets.volume(interval)
   local function parse(out)
     local v = tonumber(out:match("(%d+)%%"))
     if not v then return "" end
-    if out:match("Mute: yes") then return { text = "vol mute", fg = "#6c7086" } end
-    return string.format("vol %d%%", v)
+    if out:match("Mute: yes") then return { icon = "muted", text = "muted", fg = de.get_config().colors.dim_fg } end
+    return { icon = "volume", text = string.format("%d%%", v) }
   end
   -- pactl can hang when the sound server is stuck: read it in the background.
   local w = de.widgets.async("volume",

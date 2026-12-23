@@ -51,7 +51,12 @@ end
 
 function de.workspace.next(wrap)
   local n, cur = de.workspace.count(), de.workspace.current()
-  de.workspace.view(cur % n + 1)
+  local nxt = cur + 1
+  if nxt > n then
+    if wrap == false then return end
+    nxt = 1
+  end
+  de.workspace.view(nxt)
 end
 
 function de.workspace.prev()
@@ -195,7 +200,11 @@ function de.launcher(opts)
       end
       de.util.count_use(e.key)
       if e.app and e.app.terminal then
-        de.spawn(terminal .. " -e " .. e.app.exec)
+        local base = (terminal:match("([^/]+)$") or terminal)
+        local flag = "-e"
+        if base:find("gnome", 1, true) then flag = "--"
+        elseif base:find("xfce4", 1, true) or base:find("mate", 1, true) then flag = "-x" end
+        de.spawn(terminal .. " " .. flag .. " " .. e.app.exec)
       else
         de.spawn(e.app and e.app.exec or e.cmd)
       end
@@ -394,7 +403,11 @@ end
 de.widgets = {}
 
 function de.widgets.clock(fmt, interval)
-  return { name = "clock", interval = interval or 1, update = function() return os.date(fmt or "%a %d %b  %H:%M") end }
+  return {
+    name = "clock",
+    interval = interval or 1,
+    update = function() return { icon = "clock", text = os.date(fmt or "%a %d %b  %H:%M") } end,
+  }
 end
 
 local last_cpu
@@ -416,7 +429,7 @@ function de.widgets.cpu(interval)
         if dt > 0 then pct = math.floor(100 * (dt - di) / dt + 0.5) end
       end
       last_cpu = { total, idle }
-      return string.format("cpu %d%%", pct)
+      return { icon = "cpu", text = string.format("%d%%", pct) }
     end,
   }
 end
@@ -431,7 +444,7 @@ function de.widgets.mem(interval)
       local total = tonumber(s:match("MemTotal:%s+(%d+)"))
       local avail = tonumber(s:match("MemAvailable:%s+(%d+)"))
       if not total or not avail then return "" end
-      return string.format("mem %.1fG", (total - avail) / 1048576)
+      return { icon = "memory", text = string.format("%.1fG", (total - avail) / 1048576) }
     end,
   }
 end
@@ -447,9 +460,11 @@ function de.widgets.battery(name, interval)
       if not cap then return "" end
       local status = de.util.trim(de.util.read_file(base .. "status") or "")
       local pct = tonumber(cap) or 0
-      local icon = status == "Charging" and "+" or (status == "Full" and "=" or "")
-      local seg = { text = string.format("bat %s%d%%", icon, pct) }
-      if pct <= 15 and status ~= "Charging" then seg.fg = "#f38ba8" end
+      local seg = {
+        icon = status == "Charging" and "charging" or "battery:" .. pct,
+        text = string.format("%d%%", pct),
+      }
+      if pct <= 15 and status ~= "Charging" then seg.fg = de.get_config().colors.urgent_bg end
       return seg
     end,
   }
