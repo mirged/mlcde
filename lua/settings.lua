@@ -656,8 +656,8 @@ function de.widgets.volume(interval)
   local function parse(out)
     local v = tonumber(out:match("(%d+)%%"))
     if not v then return "" end
-    if out:match("Mute: yes") then return { text = "vol mute", fg = "#6c7086" } end
-    return string.format("vol %d%%", v)
+    if out:match("Mute: yes") then return { icon = "muted", text = "muted", fg = de.get_config().colors.dim_fg } end
+    return { icon = "volume", text = string.format("%d%%", v) }
   end
   -- pactl can hang when the sound server is stuck: read it in the background.
   local w = de.widgets.async("volume",

@@ -81,6 +81,8 @@ impl Child {
             .arg(if opts.vsync { "1" } else { "0" })
             .arg(if opts.unredirect_fullscreen { "1" } else { "0" })
             .arg(format!("{bg:06x}"))
+            .arg(opts.radius.to_string())
+            .arg(if opts.shadows { "1" } else { "0" })
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -304,7 +306,7 @@ impl Core {
             if c.bypass == 2 || !self.is_visible(w) {
                 return false;
             }
-            let covers = c.fullscreen && self.monitors.iter().any(|m| c.geom.covers(&m.rect));
+            let covers = self.fullscreen_in_front(w) && self.monitors.iter().any(|m| c.geom.covers(&m.rect));
             (covers && unredirect_fullscreen) || (c.bypass == 1 && (c.fullscreen || self.focused == Some(w)))
         })
     }
@@ -344,7 +346,12 @@ pub fn child_main(args: &[String]) -> i32 {
         return 0; // the WM already went away
     }
     let flag = |i: usize| args.get(i).is_some_and(|a| a == "1");
-    let opts = Options { vsync: flag(0), unredirect_fullscreen: flag(1) };
+    let opts = Options {
+        vsync: flag(0),
+        unredirect_fullscreen: flag(1),
+        radius: args.get(3).and_then(|s| s.parse().ok()).unwrap_or(0),
+        shadows: flag(4),
+    };
     let bg = args.get(2).and_then(|s| u32::from_str_radix(s, 16).ok()).unwrap_or(0);
     let mut out = std::io::stdout().lock();
     let h = match Handle::spawn(opts, bg) {

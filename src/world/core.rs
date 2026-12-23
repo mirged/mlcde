@@ -57,6 +57,9 @@ impl Core {
     /// The monitor showing most of `win`, if any of it is on screen.
     pub fn world_monitor(&self, win: Window) -> Option<usize> {
         let c = self.clients.get(&win)?;
+        if c.fullscreen {
+            return Some(c.fs_mon.min(self.monitors.len().checked_sub(1)?));
+        }
         let r = self.world_screen_rect(c);
         let (i, area) =
             (0..self.monitors.len()).map(|i| (i, self.monitors[i].rect.intersect_area(&r))).max_by_key(|x| x.1)?;
@@ -76,14 +79,20 @@ impl Core {
             .map(|c| c.win)
     }
 
+    /// The window on a monitor that had the focus last, or any on it.
+    pub fn last_focused_on(&self, mi: usize) -> Option<Window> {
+        let ws = self.workspaces.first()?;
+        let here = |w: &Window| {
+            self.world_monitor(*w) == Some(mi) && self.clients.get(w).is_some_and(|c| !c.pinned) && self.is_visible(*w)
+        };
+        ws.history.iter().rev().copied().find(here).or_else(|| ws.clients.iter().copied().find(here))
+    }
+
     /// What to focus when nothing in particular is asked for.
     pub fn world_fallback_focus(&self) -> Option<Window> {
         let ws = self.workspaces.first()?;
-        ws.history
-            .iter()
-            .rev()
-            .copied()
-            .find(|&w| self.on_screen(w))
+        self.last_focused_on(self.mon)
+            .or_else(|| ws.history.iter().rev().copied().find(|&w| self.on_screen(w)))
             .or_else(|| self.nearest_to_center(true))
             .or_else(|| ws.history.last().copied())
             .or_else(|| ws.clients.first().copied())
@@ -511,6 +520,11 @@ impl Core {
     pub fn world_configure_request(&mut self, e: &ConfigureRequestEvent) {
         let b = 2 * self.cfg.border_width as i32;
         let (cx, cy) = self.world.camera.target_i();
+        // A plate never needs more than the screen: games ask for all of it just
+        // before going fullscreen, which would push every neighbour away.
+        let vp = self.viewport(self.world_monitor(e.window).unwrap_or(self.mon));
+        let gap = self.cfg.tectonic.gap;
+        let most = ((vp.w - 2 * gap).max(1), (vp.h - 2 * gap).max(1));
         let Some(c) = self.clients.get_mut(&e.window) else { return };
         if c.fullscreen {
             return;
@@ -549,6 +563,11 @@ impl Core {
         if m.contains(ConfigWindow::HEIGHT) {
             r.h = e.height as i32 + b;
         }
+        if !c.floating {
+            // (one the user made larger may stay so)
+            r.w = r.w.min(most.0.max(c.world.w));
+            r.h = r.h.min(most.1.max(c.world.h));
+        }
         if r == c.world {
             return;
         }
@@ -566,7 +585,8 @@ impl Core {
     // Arrangement
 
     /// Positions every window from its world rect and the camera, and restacks:
-    /// plates < bars < floating (focused last) < pinned < fullscreen < overview < menu.
+    /// plates < bars < floating (focused last) < pinned < fullscreen < popups < overview < menu
+    /// (see fullscreen.rs for which fullscreen windows are in front).
     pub fn apply_world(&mut self) {
         let now = Instant::now();
         let (cx, cy) = self.world.camera.offset(now);
@@ -576,10 +596,11 @@ impl Core {
         for w in order {
             let Some(c) = self.clients.get(&w) else { continue };
             if c.fullscreen {
-                let mi = self.monitor_for_rect(&self.world_screen_rect(c));
-                let r = self.monitors[mi].rect;
-                self.configure(w, r, 0);
                 fulls.push(w);
+                if let Some(m) = self.world_monitor(w).and_then(|mi| self.monitors.get(mi)) {
+                    let r = m.rect;
+                    self.configure(w, r, 0);
+                }
             } else if c.pinned {
                 let r = self.outer(c.float_geom);
                 self.configure(w, r, bw);
@@ -608,8 +629,14 @@ impl Core {
             floats.push(f);
         }
         let bars: Vec<Window> = self.monitors.iter().map(|m| m.bar).filter(|&b| b != NONE).collect();
-        let overlays = self.zoom.as_ref().map(|o| o.win).into_iter().chain(self.menu.as_ref().map(|m| m.win));
-        let base: Vec<Window> = solids.into_iter().chain(bars).chain(floats).chain(pinned).chain(fulls).collect();
+        let overlays = self
+            .notify_windows()
+            .into_iter()
+            .chain(self.zoom.as_ref().map(|o| o.win))
+            .chain(self.menu.as_ref().map(|m| m.win));
+        floats.append(&mut pinned);
+        let (back, top) = self.stack_fullscreen(fulls, &mut floats);
+        let base: Vec<Window> = back.into_iter().chain(solids).chain(bars).chain(floats).chain(top).collect();
         let stack: Vec<Window> = self.apply_above_below(base).into_iter().chain(overlays).collect();
         // Restacking every animation frame would be wasted requests.
         if stack != self.last_stack {

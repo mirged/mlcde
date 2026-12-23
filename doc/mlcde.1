@@ -19,6 +19,9 @@ mlcde \- a light, Lua\-scriptable desktop environment for X11
 .B mlcde settings
 .RI [ panel ]
 .br
+.B mlcde wallpapers
+.RI [ dir " [" WxH ]]
+.br
 .B mlcde default\-config
 |
 .B config\-path
@@ -62,6 +65,11 @@ Show a short help.
 .BR \-V ", " \-\-version
 Show the version.
 .SH COMMANDS
+.TP
+.BR wallpapers " [\fIdir\fR [\fIWxH\fR]]"
+List the built-in wallpapers, or write them to
+.I dir
+as seamless PNG tiles (2560x1440 unless a size is given).
 .TP
 .BI msg " code"
 Evaluate Lua in the running instance and print the result, e.g.

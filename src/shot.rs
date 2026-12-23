@@ -923,8 +923,8 @@ impl Core {
         // label placement: above the selection, or inside it near the top edge
         let fh = self.font.height;
         let lab = label.as_ref().zip(sel).map(|(t, r)| {
-            let w = self.font.text_width(t) + 12;
-            let h = fh + 6;
+            let w = self.font.text_width(t) + 20;
+            let h = fh + 8;
             let y = if r.y - h - 4 >= 0 { r.y - h - 4 } else { r.y + 4 };
             let x = r.x.clamp(0, (self.screen_w - w).max(0));
             Rect::new(x, y, w, h)
@@ -955,7 +955,7 @@ impl Core {
         if let (Some(t), Some(l)) = (label, lab) {
             let col = &self.cfg.colors;
             let mut cv = Canvas::new(l.w as usize, l.h as usize, col.accent_bg);
-            cv.text(&mut self.font, 6, &t, col.accent_fg);
+            cv.text(&mut self.font, 10, &t, col.accent_fg);
             cv.put_at(&self.conn, win, gc, self.depth, l.x, l.y);
         }
         let _ = self.conn.flush();

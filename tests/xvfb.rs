@@ -318,3 +318,351 @@ fn lua_stubs_cover_the_api() {
         .collect();
     assert!(!names.is_empty() && missing.is_empty(), "not in lua/types/de.lua: {missing:?}");
 }
+
+/// Sets `_NET_WM_STATE_FULLSCREEN` on a window that is not mapped yet.
+fn open_fullscreen(conn: &RustConnection, instance: &str, bypass: bool) -> Window {
+    let screen = &conn.setup().roots[0];
+    let atom = |n: &str| conn.intern_atom(false, n.as_bytes()).unwrap().reply().unwrap().atom;
+    let win = conn.generate_id().unwrap();
+    let (w, h) = (screen.width_in_pixels, screen.height_in_pixels);
+    conn.create_window(0, win, screen.root, 0, 0, w, h, 0, WindowClass::INPUT_OUTPUT, 0, &CreateWindowAux::new())
+        .unwrap();
+    let class = format!("{instance}\0Xtest\0");
+    conn.change_property8(PropMode::REPLACE, win, AtomEnum::WM_CLASS, AtomEnum::STRING, class.as_bytes()).unwrap();
+    let fs = atom("_NET_WM_STATE_FULLSCREEN");
+    conn.change_property32(PropMode::REPLACE, win, atom("_NET_WM_STATE"), AtomEnum::ATOM, &[fs]).unwrap();
+    if bypass {
+        let a = atom("_NET_WM_BYPASS_COMPOSITOR");
+        conn.change_property32(PropMode::REPLACE, win, a, AtomEnum::CARDINAL, &[1]).unwrap();
+    }
+    conn.map_window(win).unwrap();
+    conn.flush().unwrap();
+    win
+}
+
+/// Asks for fullscreen the way applications do once they are open.
+fn ask_fullscreen(conn: &RustConnection, win: Window, on: bool) {
+    use x11rb::protocol::xproto::ClientMessageEvent;
+    let atom = |n: &str| conn.intern_atom(false, n.as_bytes()).unwrap().reply().unwrap().atom;
+    let data = [on as u32, atom("_NET_WM_STATE_FULLSCREEN"), 0, 1, 0];
+    let ev = ClientMessageEvent::new(32, win, atom("_NET_WM_STATE"), data);
+    let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
+    conn.send_event(false, conn.setup().roots[0].root, mask, ev).unwrap();
+    conn.flush().unwrap();
+}
+
+/// Whether `a` is stacked above `b`.
+fn above(conn: &RustConnection, a: Window, b: Window) -> bool {
+    let tree = conn.query_tree(conn.setup().roots[0].root).unwrap().reply().unwrap().children;
+    let at = |w| tree.iter().position(|&x| x == w).expect("top-level window");
+    at(a) > at(b)
+}
+
+fn eventually(s: &Session, what: &str, f: impl FnMut() -> bool) {
+    assert!(wait_until(Duration::from_secs(5), f), "{what}\n{}", s.log());
+}
+
+fn lua_client(instance: &str, code: &str) -> String {
+    format!("for _, c in ipairs(de.clients()) do if c.instance == '{instance}' then {code} end end")
+}
+
+fn is_fullscreen(instance: &str) -> String {
+    lua_client(instance, "return tostring(c.fullscreen)")
+}
+
+fn fullscreen_on_opening(mode: &str) {
+    let s = Session::start(mode);
+    let conn = s.connect();
+    let app = open_fullscreen(&conn, "app", false);
+    open_fullscreen(&conn, "game", true);
+    s.expect("return #de.clients()", "2");
+    s.expect(&is_fullscreen("app"), "false");
+    s.expect(&is_fullscreen("game"), "true");
+    // the refused window is an ordinary one, not one as large as the screen
+    let g = conn.get_geometry(app).unwrap().reply().unwrap();
+    assert!((g.width, g.height) != (1280, 800), "{}x{}", g.width, g.height);
+    // later on, it is the user who asks, in the window in use
+    std::thread::sleep(Duration::from_millis(800));
+    s.msg(&lua_client("app", "c:focus()"));
+    ask_fullscreen(&conn, app, true);
+    s.expect(&is_fullscreen("app"), "true");
+    ask_fullscreen(&conn, app, false);
+    s.expect(&is_fullscreen("app"), "false");
+}
+
+#[test]
+fn fullscreen_on_opening_classic() {
+    fullscreen_on_opening("classic");
+}
+
+#[test]
+fn fullscreen_on_opening_tectonic() {
+    fullscreen_on_opening("tectonic");
+}
+
+fn fullscreen_windows_share_a_monitor(mode: &str) {
+    let s = Session::start(mode);
+    let conn = s.connect();
+    let a = open_window(&conn, "a");
+    s.expect("return #de.clients()", "1");
+    let b = open_window(&conn, "b");
+    s.expect("return #de.clients()", "2");
+    s.msg(&lua_client("a", "c:set_fullscreen(true)"));
+    s.expect(&is_fullscreen("a"), "true");
+    let fills = |w: Window| {
+        let g = conn.get_geometry(w).unwrap().reply().unwrap();
+        (g.x, g.y, g.width, g.height) == (0, 0, 1280, 800)
+    };
+    std::thread::sleep(Duration::from_millis(800)); // (no longer "just opened")
+    // one at a time: the newest takes over, the other goes back to its place
+    for (name, front, back) in [("b", b, a), ("a", a, b), ("b", b, a), ("a", a, b)] {
+        s.msg(&lua_client(name, "c:focus()"));
+        ask_fullscreen(&conn, front, true);
+        eventually(&s, &format!("{name} takes over"), || fills(front) && !fills(back) && above(&conn, front, back));
+        s.expect(&is_fullscreen(if name == "a" { "b" } else { "a" }), "false");
+        s.expect(&lua_client(name, "return tostring(c.focused)"), "true");
+    }
+    // not from the background, though
+    ask_fullscreen(&conn, b, true);
+    s.expect(&lua_client("b", "return tostring(c.urgent)"), "true");
+    assert!(fills(a) && !fills(b), "{}", s.log());
+    s.expect(&is_fullscreen("b"), "false");
+    // a key binding or script may: it gets the focus as well
+    s.msg(&lua_client("b", "c:set_fullscreen(true)"));
+    s.expect(&lua_client("b", "return tostring(c.focused)"), "true");
+    s.expect(&is_fullscreen("a"), "false");
+    s.msg(&lua_client("a", "c:set_fullscreen(true)"));
+    s.expect(&lua_client("a", "return tostring(c.focused)"), "true");
+    // a window opening by itself doesn't take the keyboard from it
+    let c = open_window(&conn, "c");
+    s.expect("return #de.clients()", "3");
+    s.expect(&lua_client("a", "return tostring(c.focused)"), "true");
+    eventually(&s, "the new window is behind", || above(&conn, a, c));
+    // its own dialog is above it, and gets the keyboard
+    let d = conn.generate_id().unwrap();
+    let root = conn.setup().roots[0].root;
+    conn.create_window(0, d, root, 50, 50, 200, 100, 0, WindowClass::INPUT_OUTPUT, 0, &CreateWindowAux::new()).unwrap();
+    conn.change_property32(PropMode::REPLACE, d, AtomEnum::WM_TRANSIENT_FOR, AtomEnum::WINDOW, &[a]).unwrap();
+    conn.change_property8(PropMode::REPLACE, d, AtomEnum::WM_CLASS, AtomEnum::STRING, b"d\0Xtest\0").unwrap();
+    conn.map_window(d).unwrap();
+    conn.flush().unwrap();
+    s.expect(&lua_client("d", "return tostring(c.focused)"), "true");
+    eventually(&s, "the dialog is above", || above(&conn, d, a) && above(&conn, a, b));
+    // another window can be brought in front, and back
+    s.msg(&lua_client("c", "c:focus()"));
+    eventually(&s, "c in front", || above(&conn, c, a));
+    s.expect(&is_fullscreen("a"), "true");
+    s.msg(&lua_client("a", "c:focus()"));
+    eventually(&s, "a in front again", || above(&conn, a, c));
+}
+
+#[test]
+fn fullscreen_windows_share_a_monitor_classic() {
+    fullscreen_windows_share_a_monitor("classic");
+}
+
+#[test]
+fn fullscreen_windows_share_a_monitor_tectonic() {
+    fullscreen_windows_share_a_monitor("tectonic");
+}
+
+#[test]
+fn menu_with_the_mouse() {
+    let s = Session::start("classic");
+    let conn = s.connect();
+    let root = conn.setup().roots[0].root;
+    let click = |x: i16, y: i16| {
+        conn.xtest_fake_input(6, 0, x11rb::CURRENT_TIME, root, x, y, 0).unwrap();
+        conn.xtest_fake_input(4, 1, x11rb::CURRENT_TIME, root, 0, 0, 0).unwrap();
+        conn.xtest_fake_input(5, 1, x11rb::CURRENT_TIME, root, 0, 0, 0).unwrap();
+        conn.flush().unwrap();
+    };
+    // the menu's window, by its class
+    let menu = || {
+        let tree = conn.query_tree(root).unwrap().reply().unwrap().children;
+        tree.into_iter().find(|&w| {
+            let c = conn.get_property(false, w, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 16).unwrap().reply();
+            c.is_ok_and(|c| c.value.starts_with(b"mlcde-popup"))
+        })
+    };
+    let open = "de.menu { items = { 'one', 'two', 'three' }, on_select = function(t) _G.picked = t end }";
+    s.msg(open);
+    eventually(&s, "the menu opens", || menu().is_some());
+    let g = conn.get_geometry(menu().unwrap()).unwrap().reply().unwrap();
+    click(g.x + 60, g.y + g.height as i16 - 20); // the last row
+    s.expect("return tostring(_G.picked)", "three");
+    eventually(&s, "the menu closes", || menu().is_none());
+    // a click outside cancels
+    s.msg("_G.picked = nil");
+    s.msg(open);
+    eventually(&s, "the menu opens again", || menu().is_some());
+    click(5, 700);
+    eventually(&s, "the menu closes", || menu().is_none());
+    s.expect("return tostring(_G.picked)", "nil");
+}
+
+/// Splits the screen in two 640x800 monitors.
+fn split_screen(conn: &RustConnection) {
+    let root = conn.setup().roots[0].root;
+    for (name, x) in [("xtest-left", 0), ("xtest-right", 640)] {
+        let name = conn.intern_atom(false, name.as_bytes()).unwrap().reply().unwrap().atom;
+        // (the left one takes over the real output, or it would still cover both)
+        let outputs =
+            if x == 0 { conn.randr_get_screen_resources(root).unwrap().reply().unwrap().outputs } else { vec![] };
+        let m = MonitorInfo {
+            name,
+            primary: x == 0,
+            automatic: false,
+            x,
+            y: 0,
+            width: 640,
+            height: 800,
+            width_in_millimeters: 170,
+            height_in_millimeters: 212,
+            outputs,
+        };
+        conn.randr_set_monitor(root, m).unwrap();
+    }
+    conn.flush().unwrap();
+}
+
+fn fullscreen_on_two_monitors(mode: &str) {
+    let s = Session::start(mode);
+    let conn = s.connect();
+    split_screen(&conn);
+    s.expect("return de.monitor.count()", "2");
+    let go_to = |i: u32| {
+        // (focus() moves by a number of monitors)
+        s.msg(&format!("if de.monitor.current() ~= {i} then de.monitor.focus(1) end"));
+        s.expect("return de.monitor.current()", &i.to_string());
+    };
+    let place = |w: Window| {
+        let g = conn.get_geometry(w).unwrap().reply().unwrap();
+        (g.x, g.y, g.width, g.height)
+    };
+    go_to(1);
+    let a = open_window(&conn, "a");
+    s.expect("return #de.clients()", "1");
+    s.msg(&lua_client("a", "c:set_fullscreen(true)"));
+    eventually(&s, "a fills the left monitor", || place(a) == (0, 0, 640, 800));
+    go_to(2);
+    let b = open_window(&conn, "b");
+    s.expect("return #de.clients()", "2");
+    s.msg(&lua_client("b", "c:focus()"));
+    s.msg(&lua_client("b", "c:set_fullscreen(true)"));
+    eventually(&s, "b fills the right monitor", || place(b) == (640, 0, 640, 800));
+    // neither disturbs the other
+    s.msg(&lua_client("a", "c:focus()"));
+    s.expect(&is_fullscreen("b"), "true");
+    assert_eq!((place(a), place(b)), ((0, 0, 640, 800), (640, 0, 640, 800)), "{}", s.log());
+    s.msg(&lua_client("a", "c:set_fullscreen(false)"));
+    s.expect(&is_fullscreen("a"), "false");
+    s.expect(&is_fullscreen("b"), "true");
+    assert_eq!(place(b), (640, 0, 640, 800));
+}
+
+#[test]
+fn fullscreen_on_two_monitors_classic() {
+    fullscreen_on_two_monitors("classic");
+}
+
+#[test]
+fn fullscreen_on_two_monitors_tectonic() {
+    fullscreen_on_two_monitors("tectonic");
+}
+
+/// A wallpaper set by feh and the like stays, also when mlcde restarts drawing.
+#[test]
+fn another_programs_wallpaper_is_kept() {
+    let s = Session::start("classic");
+    let conn = s.connect();
+    let screen = &conn.setup().roots[0];
+    let root = screen.root;
+    let atom = conn.intern_atom(false, b"_XROOTPMAP_ID").unwrap().reply().unwrap().atom;
+    let current = || {
+        let r = conn.get_property(false, root, atom, AtomEnum::PIXMAP, 0, 1).unwrap().reply().unwrap();
+        r.value32().and_then(|mut v| v.next()).unwrap_or(0)
+    };
+    eventually(&s, "the default wallpaper is set", || current() != 0);
+    // ours is being drawn while the other program sets its own
+    let pm = conn.generate_id().unwrap();
+    conn.create_pixmap(screen.root_depth, pm, root, 1280, 800).unwrap();
+    let gc = conn.generate_id().unwrap();
+    let red = x11rb::protocol::xproto::CreateGCAux::new().foreground(0xff0000);
+    conn.create_gc(gc, pm, &red).unwrap();
+    let all = x11rb::protocol::xproto::Rectangle { x: 0, y: 0, width: 1280, height: 800 };
+    conn.poly_fill_rectangle(pm, gc, &[all]).unwrap();
+    conn.change_property32(PropMode::REPLACE, root, atom, AtomEnum::PIXMAP, &[pm]).unwrap();
+    conn.flush().unwrap();
+    // the space between the bar's islands shows it
+    let bar_pixel = || {
+        let tree = conn.query_tree(root).unwrap().reply().unwrap().children;
+        tree.into_iter().find_map(|w| {
+            let g = conn.get_geometry(w).unwrap().reply().ok()?;
+            if (g.x, g.y, g.width) != (0, 0, 1280) || g.height > 60 {
+                return None;
+            }
+            let f = x11rb::protocol::xproto::ImageFormat::Z_PIXMAP;
+            let i = conn.get_image(f, w, 2, 1, 1, 1, !0).unwrap().reply().ok()?;
+            Some([i.data[2], i.data[1], i.data[0]])
+        })
+    };
+    eventually(&s, "the bar follows it", || bar_pixel() == Some([255, 0, 0]));
+    s.msg("de.config { gap = 12 }");
+    s.expect("return de.get_config().gap_inner", "12");
+    assert_eq!(current(), pm);
+}
+
+/// A wallpaper set by another program (feh) isn't drawn over by the default.
+#[test]
+fn keeps_a_wallpaper_set_by_another_program() {
+    let s = Session::start("classic");
+    let conn = s.connect();
+    let screen = &conn.setup().roots[0];
+    let root = screen.root;
+    let atom = conn.intern_atom(false, b"_XROOTPMAP_ID").unwrap().reply().unwrap().atom;
+    let shown = || {
+        let r = conn.get_property(false, root, atom, AtomEnum::PIXMAP, 0, 1).unwrap().reply().unwrap();
+        r.value32().and_then(|mut v| v.next())
+    };
+    eventually(&s, "the default wallpaper", || shown().is_some());
+    let default = shown();
+    let pm = conn.generate_id().unwrap();
+    conn.create_pixmap(screen.root_depth, pm, root, 1280, 800).unwrap();
+    // while another preset is being drawn
+    s.msg("de.config { wallpaper = 'preset:nebula' }");
+    conn.change_property32(PropMode::REPLACE, root, atom, AtomEnum::PIXMAP, &[pm]).unwrap();
+    conn.flush().unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    let now = shown();
+    assert_ne!(now, default);
+    // either ours finished first and was replaced, or it gave way
+    assert_eq!(now, Some(pm), "{}", s.log());
+    s.expect("return 'alive'", "alive");
+}
+
+/// Tectonic: switching to a monitor works whether it is empty or not.
+#[test]
+fn focus_moves_between_monitors_tectonic() {
+    let s = Session::start("tectonic");
+    let conn = s.connect();
+    split_screen(&conn);
+    s.expect("return de.monitor.count()", "2");
+    s.msg("if de.monitor.current() ~= 1 then de.monitor.focus(1) end");
+    open_window(&conn, "a");
+    s.expect("return #de.clients()", "1");
+    s.expect(&lua_client("a", "return tostring(c.focused)"), "true");
+    s.msg("de.monitor.focus(1)");
+    s.expect("return de.monitor.current()", "2");
+    s.expect(&lua_client("a", "return tostring(c.focused)"), "false");
+    // and it stays there
+    std::thread::sleep(Duration::from_millis(400));
+    s.expect("return de.monitor.current()", "2");
+    // a new window opens there
+    open_window(&conn, "b");
+    s.expect(&lua_client("b", "return tostring(c.focused and c.geometry.x >= 640)"), "true");
+    s.msg("de.monitor.focus(1)");
+    s.expect(&lua_client("a", "return tostring(c.focused)"), "true");
+    s.msg("de.monitor.focus(1)");
+    s.expect(&lua_client("b", "return tostring(c.focused)"), "true");
+}

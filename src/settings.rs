@@ -18,8 +18,10 @@ use x11rb::wrapper::ConnectionExt as _;
 
 use crate::config::parse_color;
 use crate::draw::{Canvas, Font, mix};
+use crate::glass::{Glass, Pane};
 use crate::keys::{self, Keymap};
 use crate::layout::Rect;
+use crate::scenery;
 
 const PANELS: [(&str, &str); 6] = [
     ("sound", "Sound"),
@@ -29,7 +31,13 @@ const PANELS: [(&str, &str); 6] = [
     ("appearance", "Appearance"),
     ("power", "Power & screen"),
 ];
-const SIDEBAR: i32 = 200;
+/// The sidebar's icon for each panel.
+const ICONS: [&str; 6] = ["volume", "mouse", "monitor", "keyboard", "palette", "power"];
+const SIDEBAR: i32 = 224;
+/// Space around and inside the cards, and wallpaper thumbnails per line.
+const MARGIN: i32 = 28;
+const CARD: i32 = 18;
+const THUMBS: usize = 4;
 const REVERT_SECS: u64 = 15;
 const TIMEOUTS: [(u32, &str); 9] = [
     (0, "never"),
@@ -93,13 +101,24 @@ fn num(v: f64) -> String {
 enum Ctl {
     Heading,
     Note,
-    Slider { v: f64, min: f64, max: f64, step: f64, unit: &'static str },
+    Slider {
+        v: f64,
+        min: f64,
+        max: f64,
+        step: f64,
+        unit: &'static str,
+    },
     Toggle(bool),
-    Choice { opts: Vec<String>, sel: Option<usize> },
+    Choice {
+        opts: Vec<String>,
+        sel: Option<usize>,
+    },
     Buttons(Vec<String>),
     Text(String),
     Color(String),
     Monitors,
+    /// The built-in wallpapers, and which one is set.
+    Wallpapers(Option<usize>),
 }
 
 struct Row {
@@ -140,6 +159,7 @@ enum Hit {
     Button(usize, usize),
     Popup(usize),
     Mon(usize),
+    Nothing,
 }
 
 struct Popup {
@@ -188,7 +208,6 @@ struct Pal {
     accent: u32,
     accent_fg: u32,
     urgent: u32,
-    field: u32,
 }
 
 pub struct App {
@@ -227,6 +246,16 @@ pub struct App {
     next_panel: Instant,
     test_text: String,
     running: bool,
+    root: Window,
+    rootpmap: Atom,
+    /// The desktop picture seen through the window, blurred.
+    glass: Glass,
+    tint: f32,
+    /// The window's top-left corner on the screen; None: ask the server.
+    origin: Option<(i32, i32)>,
+    /// The empty window as drawn for (place, size).
+    back: Option<(Rect, Vec<u32>)>,
+    thumbs: Vec<Canvas>,
 }
 
 /// `mlcde settings [panel]`
@@ -269,6 +298,7 @@ pub fn run(panel: Option<String>) -> Result<(), String> {
     let atom = |n: &str| conn.intern_atom(false, n.as_bytes()).ok().and_then(|c| c.reply().ok()).map(|r| r.atom);
     let (protocols, delete, net_name, utf8) =
         (atom("WM_PROTOCOLS"), atom("WM_DELETE_WINDOW"), atom("_NET_WM_NAME"), atom("UTF8_STRING"));
+    let rootpmap = atom("_XROOTPMAP_ID").unwrap_or(0);
     let title = b"mlcde settings";
     let _ = conn.change_property8(PropMode::REPLACE, win, AtomEnum::WM_NAME, AtomEnum::STRING, title);
     if let (Some(n), Some(u)) = (net_name, utf8) {
@@ -321,7 +351,6 @@ pub fn run(panel: Option<String>) -> Result<(), String> {
             accent: 0x89b4fa,
             accent_fg: 0x11111b,
             urgent: 0xf38ba8,
-            field: 0x313244,
         },
         size: (w, h),
         lua,
@@ -347,8 +376,19 @@ pub fn run(panel: Option<String>) -> Result<(), String> {
         next_panel: Instant::now() + Duration::from_millis(600),
         test_text: String::new(),
         running: true,
+        root: screen.root,
+        rootpmap,
+        glass: Glass::solid(0x1e1e2e),
+        tint: 0.62,
+        origin: None,
+        back: None,
+        thumbs: vec![],
     };
+    // a new wallpaper is announced on the root window
+    let watch = ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE);
+    let _ = app.conn.change_window_attributes(app.root, &watch);
     app.refresh(None);
+    app.read_glass();
     let _ = app.conn.map_window(win);
     let _ = app.conn.flush();
     app.event_loop();
@@ -412,6 +452,24 @@ impl App {
         }
     }
 
+    /// Blurs the current desktop picture.
+    fn read_glass(&mut self) {
+        let pm = self
+            .conn
+            .get_property(false, self.root, self.rootpmap, AtomEnum::PIXMAP, 0, 1)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| r.value32().and_then(|mut v| v.next()))
+            .filter(|&p| p != 0);
+        let picture = pm.and_then(|pm| {
+            let g = self.conn.get_geometry(pm).ok()?.reply().ok()?;
+            let r = Rect::new(0, 0, g.width as i32, g.height as i32);
+            Some(Glass::new(&crate::draw::read_pixels(&self.conn, pm, r)?, g.width as usize, g.height as usize))
+        });
+        self.glass = picture.unwrap_or_else(|| Glass::solid(self.pal.bg));
+        self.back = None;
+    }
+
     /// Follows mlcde's own colors and font.
     fn restyle(&mut self) {
         let Some(cfg) = get::<Table>(&self.state, "config") else { return };
@@ -428,7 +486,10 @@ impl App {
                 self.pal.fg,
                 0.04,
             ));
-            self.pal.field = mix(self.pal.bg, self.pal.fg, 0.10);
+            let tint = get::<f64>(&cfg, "glass").unwrap_or(0.62) as f32;
+            self.tint = tint;
+            self.back = None;
+            self.read_glass();
         }
         let fonts: Vec<String> = get::<Vec<String>>(&cfg, "font").unwrap_or_default();
         let size = get::<f64>(&cfg, "font_size").unwrap_or(14.0) as f32;
@@ -503,7 +564,7 @@ impl App {
                 desc,
                 Ctl::Slider { v, min: 0.0, max: 150.0, step: 1.0, unit: "%" },
             ));
-            rows.push(Row::new(format!("app.mute:{id}"), "    mute", Ctl::Toggle(get(&app, "muted").unwrap_or(false))));
+            rows.push(Row::new(format!("app.mute:{id}"), "Mute", Ctl::Toggle(get(&app, "muted").unwrap_or(false))));
         }
         rows
     }
@@ -659,7 +720,24 @@ impl App {
         let comp = get::<Table>(&c, "compositor");
         let n = |t: &Option<Table>, k: &str| t.as_ref().and_then(|t| get::<f64>(t, k)).unwrap_or(0.0);
         let fonts: Vec<String> = get(&c, "font").unwrap_or_default();
+        let path = get::<Table>(&c, "wallpaper").and_then(|w| get::<String>(&w, "path")).unwrap_or_default();
+        let preset = scenery::preset(&path).and_then(Result::ok);
+        let file = if preset.is_some() { String::new() } else { path };
         let mut rows = vec![
+            Row::heading("Wallpaper"),
+            Row::new("ap.wall", "", Ctl::Wallpapers(preset)),
+            Row::new("ap.wall_file", "Your own picture (PNG, JPEG)", Ctl::Text(file)),
+            Row::new(
+                "ap.glass",
+                "Glass clarity",
+                Ctl::Slider {
+                    v: ((1.0 - get::<f64>(&c, "glass").unwrap_or(0.62)) * 100.0).round(),
+                    min: 0.0,
+                    max: 100.0,
+                    step: 1.0,
+                    unit: "%",
+                },
+            ),
             Row::heading("Text"),
             Row::new("ap.font", "Font", Ctl::Text(fonts.join(", "))),
             Row::new(
@@ -678,6 +756,7 @@ impl App {
             rows.push(Row::new(format!("ap.c.{k}"), label, Ctl::Color(v)));
         }
         let top = bar.as_ref().and_then(|b| get::<String>(b, "position")).as_deref() != Some("bottom");
+        let full = bar.as_ref().and_then(|b| get::<String>(b, "style")).as_deref() == Some("full");
         rows.extend([
             Row::heading("Windows and bar"),
             Row::new(
@@ -699,6 +778,11 @@ impl App {
                 "ap.bar_pos",
                 "Bar position",
                 Ctl::Choice { opts: vec!["top".into(), "bottom".into()], sel: Some(!top as usize) },
+            ),
+            Row::new(
+                "ap.bar_style",
+                "Bar style",
+                Ctl::Choice { opts: vec!["floating islands".into(), "full width".into()], sel: Some(full as usize) },
             ),
             Row::heading("Tectonic mode"),
             Row::new(
@@ -739,13 +823,21 @@ impl App {
         rows.extend([
             Row::heading("Compositor (experimental)"),
             Row::new("ap.comp", "OpenGL compositor", Ctl::Toggle(on)),
+            Row::new(
+                "ap.comp.radius",
+                "Rounded window corners",
+                Ctl::Slider { v: n(&comp, "corner_radius"), min: 0.0, max: 32.0, step: 1.0, unit: " px" },
+            ),
+            Row::new("ap.comp.shadows", "Window shadows", Ctl::Toggle(flag("shadows", true))),
             Row::new("ap.comp.vsync", "VSync", Ctl::Toggle(flag("vsync", true))),
             Row::new(
                 "ap.comp.unredirect",
                 "Step aside for fullscreen windows",
                 Ctl::Toggle(flag("unredirect_fullscreen", true)),
             ),
-            Row::note("Tear-free output. Games and video players can still ask to bypass it."),
+            Row::note(
+                "Tear-free, with rounded windows and shadows. Games and video players can still ask to bypass it.",
+            ),
         ]);
         rows
     }
@@ -1030,6 +1122,20 @@ impl App {
                         let list: Vec<String> = s.split(',').map(|f| lit(f.trim())).filter(|f| f != "\"\"").collect();
                         format!("font = {{ {} }}", list.join(", "))
                     }
+                    ("ap.wall", Act::Press(k)) => {
+                        let Some(p) = scenery::PRESETS.get(k) else { return };
+                        format!("wallpaper = {}", lit(&format!("{}{}", scenery::PREFIX, p.0)))
+                    }
+                    ("ap.wall_file", Act::Text(s)) => match s.trim() {
+                        "" => "wallpaper = false".into(),
+                        f => format!("wallpaper = {}", lit(f)),
+                    },
+                    ("ap.glass", Act::Set(v)) => format!("glass = {}", num((100.0 - v) / 100.0)),
+                    ("ap.bar_style", Act::Choose(i)) => {
+                        format!("bar = {{ style = {} }}", lit(if i == 1 { "full" } else { "floating" }))
+                    }
+                    ("ap.comp.radius", Act::Set(v)) => format!("compositor = {{ corner_radius = {} }}", num(v)),
+                    ("ap.comp.shadows", Act::Toggle(b)) => format!("compositor = {{ shadows = {b} }}"),
                     ("ap.font_size", Act::Set(v)) => format!("font_size = {}", num(v)),
                     ("ap.border", Act::Set(v)) => format!("border_width = {}", num(v)),
                     ("ap.gaps", Act::Set(v)) => format!("gap_inner = {0}, gap_outer = {0}", num(v)),
@@ -1094,67 +1200,137 @@ impl App {
     // Drawing
 
     fn row_h(&self, r: &Row) -> i32 {
-        let base = self.font.height + 18;
+        let base = self.font.height + 24;
         match r.ctl {
             Ctl::Monitors => 260,
-            Ctl::Heading => base + 8,
+            Ctl::Heading => base + 14,
+            Ctl::Wallpapers(_) => {
+                let lines = scenery::PRESETS.len().div_ceil(THUMBS) as i32;
+                2 * CARD - 8 + lines * (self.thumb_size().1 + self.font.height + 18) - 10
+            }
             _ => base,
         }
     }
 
+    fn thumb_size(&self) -> (i32, i32) {
+        let n = THUMBS as i32;
+        let w = ((self.content_rect().w - 2 * MARGIN - 2 * CARD - (n - 1) * 12) / n).max(40);
+        (w, w * 9 / 16)
+    }
+
     fn content_rect(&self) -> Rect {
-        let sh = self.font.height + 14;
+        let sh = self.font.height + 18;
         Rect::new(SIDEBAR, 0, (self.size.0 - SIDEBAR).max(1), (self.size.1 - sh).max(1))
+    }
+
+    /// The first row's distance from the top of the (unscrolled) content.
+    fn rows_top(&self) -> i32 {
+        24 + self.title_font.height + 6
+    }
+
+    /// A field or button: a lighter patch of glass.
+    fn field(cv: &mut Canvas, r: Rect, radius: i32, fg: u32, ring: Option<u32>) {
+        cv.round_rect_alpha(r.x, r.y, r.w, r.h, radius, fg, 24);
+        match ring {
+            Some(c) => cv.round_outline(r.x, r.y, r.w, r.h, radius, 1, c),
+            None => cv.round_edge(r.x, r.y, r.w, r.h, radius, fg, 44, 22),
+        }
+    }
+
+    /// The window without its contents; computed once per place and size.
+    fn backdrop(&mut self) -> Canvas {
+        if self.origin.is_none() {
+            let t = self.conn.translate_coordinates(self.win, self.root, 0, 0).ok().and_then(|c| c.reply().ok());
+            self.origin = Some(t.map_or((0, 0), |t| (t.dst_x as i32, t.dst_y as i32)));
+        }
+        let at = self.origin.unwrap_or_default();
+        let (w, h) = (self.size.0.max(1), self.size.1.max(1));
+        let mut cv = Canvas::new(w as usize, h as usize, self.pal.bg);
+        match &self.back {
+            Some((r, px)) if *r == Rect::new(at.0, at.1, w, h) => cv.px.copy_from_slice(px),
+            _ => {
+                let side = self.pal.side;
+                let p = |k: f32| Pane { tint: side, opacity: self.tint + (1.0 - self.tint) * k, radius: 0 };
+                // the sidebar is the clearer glass, the page is easier to read on
+                self.glass.fill(&mut cv, at, Rect::new(0, 0, SIDEBAR, h), p(0.0), 0.03);
+                self.glass.fill(&mut cv, at, Rect::new(SIDEBAR, 0, w - SIDEBAR, h), p(0.45), 0.03);
+                cv.shade(SIDEBAR - 1, 0, 1, h, 0xffffff, 20);
+                self.back = Some((Rect::new(at.0, at.1, w, h), cv.px.clone()));
+            }
+        }
+        cv
     }
 
     fn draw(&mut self) {
         self.rows = self.build_rows();
         let (w, h) = self.size;
+        let mut cv = self.backdrop();
+        let clean = self.back.as_ref().map(|b| b.1.clone()).unwrap_or_default();
         let p = &self.pal;
-        let (bg, fg, dim, side, accent, accent_fg, urgent, field) =
-            (p.bg, p.fg, p.dim, p.side, p.accent, p.accent_fg, p.urgent, p.field);
-        let accent_top = mix(accent, 0xffffff, 0.22);
-        let accent_bot = mix(accent, 0x000000, 0.12);
-        let mut cv = Canvas::new(w.max(1) as usize, h.max(1) as usize, bg);
-        // soft vertical wash across the content
-        cv.round_rect_v(0, 0, w, h, 0, mix(bg, fg, 0.045), mix(bg, 0x000000, 0.10));
+        let (bg, fg, side, accent, accent_fg, urgent) = (p.bg, p.fg, p.side, p.accent, p.accent_fg, p.urgent);
+        let dim = mix(p.dim, fg, 0.35);
+        let field = mix(side, fg, 0.12);
         let mut hits: Vec<(Rect, Hit)> = vec![];
         let fh = self.font.height;
         let area = self.content_rect();
 
         // rows
-        let x0 = area.x + 28;
-        let cw = area.w - 56;
+        let x0 = area.x + MARGIN;
+        let cw = area.w - 2 * MARGIN;
         let label_w = (cw * 2 / 5).clamp(140, 320);
-        let mut y = 20 - self.scroll;
-        let t = PANELS[self.panel].1;
-        let th = self.title_font.height;
-        cv.round_rect_v(x0 - 14, y + 2, 4, (th - 4).max(4), 2, accent_top, accent);
-        cv.text_at(&mut self.title_font, x0, y, t, fg);
-        y += th + 16;
+        let mut y = 24 - self.scroll;
+        cv.text_at(&mut self.title_font, x0, y, PANELS[self.panel].1, fg);
+        y = self.rows_top() - self.scroll;
+        // cards: the rows between two headings
+        let mut top = y;
+        let mut start = None;
+        for i in 0..=self.rows.len() {
+            let ends = self.rows.get(i).is_none_or(|r| matches!(r.ctl, Ctl::Heading | Ctl::Monitors));
+            if ends && let Some(from) = start.take() {
+                let r = Rect::new(x0, from, cw, top - from);
+                if r.y < h && r.y + r.h > 0 {
+                    cv.round_rect_alpha(r.x, r.y, r.w, r.h, 14, 0xffffff, 13);
+                    cv.round_edge(r.x, r.y, r.w, r.h, 14, 0xffffff, 36, 14);
+                }
+            }
+            if let Some(r) = self.rows.get(i) {
+                if !ends && start.is_none() {
+                    start = Some(top);
+                }
+                top += self.row_h(r);
+            }
+        }
         let mut mon_area = None;
+        let mut first = true; // in its card
         for i in 0..self.rows.len() {
             let rh = self.row_h(&self.rows[i]);
             let row = &self.rows[i];
             let ty = y + (rh - fh) / 2;
-            let ctl = Rect::new(x0 + label_w, y + 5, cw - label_w, rh - 10);
+            // controls end at the card's right padding
+            let ctl = Rect::new(x0 + label_w, y + 5, cw - label_w - CARD, rh - 10);
+            let right = ctl.x + ctl.w;
             let focused = self.focus == Some(i);
-            if focused {
-                cv.round_rect(x0 - 10, y + 1, cw + 20, rh - 2, 10, mix(bg, accent, 0.09));
+            let in_card = !matches!(row.ctl, Ctl::Heading | Ctl::Monitors);
+            if in_card && !first {
+                cv.shade(x0 + CARD, y, cw - 2 * CARD, 1, 0xffffff, 16);
+            }
+            first = !in_card;
+            if y + rh < 0 || y > h {
+                y += rh;
+                continue; // scrolled away
             }
             match &row.ctl {
                 Ctl::Heading => {
-                    cv.text_at(&mut self.font, x0, y + rh - fh - 6, &row.label, accent);
-                    cv.round_rect(x0, y + rh - 3, cw, 1, 0, mix(bg, dim, 0.5));
+                    cv.text_at(&mut self.font, x0 + 4, y + rh - fh - 8, &row.label, dim);
                 }
                 Ctl::Note => {
-                    let t = self.font.truncate(&row.label, cw);
-                    cv.text_at(&mut self.font, x0, ty, &t, dim);
+                    let t = self.font.truncate(&row.label, cw - 2 * CARD);
+                    cv.text_at(&mut self.font, x0 + CARD, ty, &t, dim);
                 }
                 Ctl::Monitors => mon_area = Some(Rect::new(x0, y + 6, cw, rh - 12)),
                 _ => {
-                    let t = self.font.truncate(&row.label, label_w - 12);
-                    cv.text_at(&mut self.font, x0, ty, &t, fg);
+                    let t = self.font.truncate(&row.label, label_w - CARD - 12);
+                    cv.text_at(&mut self.font, x0 + CARD, ty, &t, fg);
                 }
             }
             match &row.ctl {
@@ -1163,108 +1339,138 @@ impl App {
                         Some(Drag::Slider { row, v, .. }) if *row == i => *v,
                         _ => *v,
                     };
-                    let vw = self.font.text_width("-0.00 ms") + 12;
-                    let track = Rect::new(ctl.x, ctl.y + ctl.h / 2 - 3, (ctl.w - vw).max(40), 6);
+                    let vw = self.font.text_width("1000 ms") + 14;
+                    let track = Rect::new(ctl.x, ctl.y + ctl.h / 2 - 2, (ctl.w - vw).max(40), 4);
                     let k = ((v - min) / (max - min)).clamp(0.0, 1.0);
-                    cv.round_rect(track.x, track.y, track.w, track.h, 3, mix(field, 0x000000, 0.18));
+                    cv.round_rect_alpha(track.x, track.y, track.w, track.h, 2, fg, 44);
                     let fillw = (track.w as f64 * k).round() as i32;
-                    if fillw > 0 {
-                        cv.round_glow(track.x - 2, track.y - 2, fillw + 4, track.h + 4, 4, accent, 45, 6.0);
-                        cv.round_rect_v(track.x, track.y, fillw, track.h, 3, accent_top, accent_bot);
-                    }
-                    let d = 18;
-                    let kx = track.x + fillw - d / 2;
+                    cv.round_rect(track.x, track.y, fillw, track.h, 2, accent);
+                    let d = 16;
+                    let kx = track.x + (((track.w - d) as f64) * k).round() as i32;
                     let ky = ctl.y + (ctl.h - d) / 2;
                     if focused {
-                        cv.round_glow(kx - 2, ky - 2, d + 4, d + 4, d / 2 + 2, accent, 110, 10.0);
-                        cv.round_rect_v(kx, ky, d, d, d / 2, mix(accent, 0xffffff, 0.45), accent);
-                    } else {
-                        cv.round_rect_v(kx, ky, d, d, d / 2, mix(fg, 0xffffff, 0.35), mix(fg, 0x000000, 0.08));
+                        cv.round_rect_alpha(kx - 5, ky - 5, d + 10, d + 10, d / 2 + 5, accent, 70);
                     }
+                    cv.round_shadow(kx, ky + 1, d, d, d / 2, 90, 4);
+                    cv.round_rect(kx, ky, d, d, d / 2, 0xffffff);
                     let text = if *step < 1.0 { format!("{v:+.2}{unit}") } else { format!("{v:.0}{unit}") };
-                    cv.text_at(&mut self.font, track.x + track.w + 12, ty, &text, fg);
+                    let tw = self.font.text_width(&text);
+                    cv.text_at(&mut self.font, right - tw, ty, &text, dim);
                     hits.push((Rect::new(track.x - 8, ctl.y, track.w + 16, ctl.h), Hit::Row(i)));
                 }
                 Ctl::Toggle(on) => {
-                    let r = Rect::new(ctl.x, ctl.y + (ctl.h - 24) / 2, 46, 24);
+                    let (tw, th) = (42, 24);
+                    let r = Rect::new(right - tw, ctl.y + (ctl.h - th) / 2, tw, th);
                     if *on {
-                        cv.round_glow(r.x - 2, r.y - 2, r.w + 4, r.h + 4, 14, accent, 70, 8.0);
-                        cv.round_rect_v(r.x, r.y, r.w, r.h, 12, accent_top, accent_bot);
+                        cv.round_rect(r.x, r.y, r.w, r.h, 12, accent);
                     } else {
-                        cv.round_rect(r.x, r.y, r.w, r.h, 12, mix(field, 0x000000, 0.15));
-                        cv.round_outline(r.x, r.y, r.w, r.h, 12, 1, mix(field, fg, 0.18));
+                        cv.round_rect_alpha(r.x, r.y, r.w, r.h, 12, fg, 52);
                     }
                     let d = 18;
                     let kx = if *on { r.x + r.w - d - 3 } else { r.x + 3 };
-                    cv.round_rect_v(kx, r.y + 3, d, d, d / 2, 0xffffff, mix(0xffffff, fg, 0.18));
+                    cv.round_shadow(kx, r.y + 4, d, d, d / 2, 70, 3);
+                    cv.round_rect(kx, r.y + 3, d, d, d / 2, 0xffffff);
                     if focused {
-                        cv.round_outline(r.x - 3, r.y - 3, r.w + 6, r.h + 6, 15, 1, accent);
+                        cv.round_outline(r.x - 3, r.y - 3, r.w + 6, r.h + 6, 15, 2, accent);
                     }
-                    cv.text_at(&mut self.font, r.x + r.w + 12, ty, if *on { "on" } else { "off" }, dim);
-                    hits.push((Rect::new(r.x, ctl.y, r.w + 60, ctl.h), Hit::Row(i)));
+                    // the whole row switches it
+                    hits.push((Rect::new(x0, y, cw, rh), Hit::Row(i)));
                 }
                 Ctl::Choice { opts, sel } => {
-                    let r = Rect::new(ctl.x, ctl.y, ctl.w.min(420), ctl.h);
-                    cv.round_rect(r.x, r.y, r.w, r.h, 8, field);
-                    cv.fill(r.x + 8, r.y + 1, r.w - 16, 1, mix(field, 0xffffff, 0.08));
-                    cv.round_outline(r.x, r.y, r.w, r.h, 8, 1, if focused { accent } else { mix(field, fg, 0.15) });
+                    let cwid = ctl.w.min(320);
+                    let r = Rect::new(right - cwid, ctl.y, cwid, ctl.h);
+                    Self::field(&mut cv, r, 9, fg, focused.then_some(accent));
                     let text = sel.and_then(|s| opts.get(s)).cloned().unwrap_or_else(|| "—".into());
-                    let t = self.font.truncate(&text, r.w - 40);
-                    cv.text_at(&mut self.font, r.x + 10, ty, &t, fg);
-                    cv.text_at(&mut self.font, r.x + r.w - 22, ty, "▾", dim);
+                    let t = self.font.truncate(&text, r.w - 44);
+                    cv.text_at(&mut self.font, r.x + 12, ty, &t, fg);
+                    crate::icons::draw(&mut cv, "down", r.x + r.w - 28, r.y + (r.h - 18) / 2, 18, dim);
                     hits.push((r, Hit::Row(i)));
                 }
                 Ctl::Buttons(labels) => {
-                    let mut bx = ctl.x;
+                    let mut bx = x0 + CARD;
+                    if !row.label.is_empty() {
+                        // the message took the label's place: put the buttons after it
+                        bx = ctl.x.max(bx + self.font.text_width(&row.label) + 16);
+                    }
                     for (k, l) in labels.iter().enumerate() {
                         let bw = self.font.text_width(l) + 32;
-                        let primary = k == 0;
-                        if primary {
-                            if focused {
-                                cv.round_glow(bx, ctl.y, bw, ctl.h, 8, accent, 60, 7.0);
-                            }
-                            cv.round_rect_v(bx, ctl.y, bw, ctl.h, 8, accent_top, accent_bot);
+                        let r = Rect::new(bx, ctl.y, bw, ctl.h);
+                        if k == 0 {
+                            cv.round_rect(r.x, r.y, r.w, r.h, 9, accent);
                         } else {
-                            cv.round_rect(bx, ctl.y, bw, ctl.h, 8, field);
-                            cv.round_outline(bx, ctl.y, bw, ctl.h, 8, 1, mix(field, fg, 0.18));
+                            Self::field(&mut cv, r, 9, fg, None);
                         }
                         if focused && k == 0 {
-                            cv.round_outline(bx - 3, ctl.y - 3, bw + 6, ctl.h + 6, 11, 1, accent);
+                            cv.round_outline(bx - 3, ctl.y - 3, bw + 6, ctl.h + 6, 12, 2, accent);
                         }
-                        cv.text_at(&mut self.font, bx + 16, ty, l, if primary { accent_fg } else { fg });
-                        hits.push((Rect::new(bx, ctl.y, bw, ctl.h), Hit::Button(i, k)));
+                        cv.text_at(&mut self.font, bx + 16, ty, l, if k == 0 { accent_fg } else { fg });
+                        hits.push((r, Hit::Button(i, k)));
                         bx += bw + 10;
-                    }
-                    if !row.label.is_empty() {
-                        cv.text_at(&mut self.font, bx + 8, ty, &row.label, urgent);
                     }
                 }
                 Ctl::Text(v) | Ctl::Color(v) => {
                     let swatch = matches!(row.ctl, Ctl::Color(_));
-                    let r = Rect::new(ctl.x, ctl.y, if swatch { 180 } else { ctl.w.min(420) }, ctl.h);
+                    let wid = if swatch { 130 } else { ctl.w.min(320) };
+                    let r = Rect::new(right - wid, ctl.y, wid, ctl.h);
                     let editing = self.edit.as_ref().filter(|e| e.row == i);
-                    cv.round_rect(r.x, r.y, r.w, r.h, 8, field);
-                    cv.fill(r.x + 8, r.y + 1, r.w - 16, 1, mix(field, 0xffffff, 0.08));
-                    cv.round_outline(
-                        r.x,
-                        r.y,
-                        r.w,
-                        r.h,
-                        8,
-                        1,
-                        if editing.is_some() || focused { accent } else { mix(field, fg, 0.15) },
-                    );
+                    Self::field(&mut cv, r, 9, fg, (editing.is_some() || focused).then_some(accent));
                     let text = editing.map(|e| e.text.as_str()).unwrap_or(v);
-                    let t = self.font.truncate(text, r.w - 20);
-                    let tw = cv.text_at(&mut self.font, r.x + 8, ty, &t, fg);
+                    // while typing, the end of a long text is what matters
+                    let mut shown = text;
                     if editing.is_some() {
-                        cv.fill(r.x + 9 + tw, ty, 2, fh, accent);
+                        while self.font.text_width(shown) > r.w - 26 {
+                            let Some((k, _)) = shown.char_indices().nth(1) else { break };
+                            shown = &shown[k..];
+                        }
                     }
-                    if swatch && let Ok(c) = parse_color(editing.map(|e| e.text.as_str()).unwrap_or(v)) {
-                        cv.round_rect(r.x + r.w + 10, r.y, r.h * 2, r.h, 5, c);
-                        cv.round_outline(r.x + r.w + 10, r.y, r.h * 2, r.h, 5, 1, mix(bg, fg, 0.3));
+                    let t = self.font.truncate(shown, r.w - 22);
+                    let tw = cv.text_at(&mut self.font, r.x + 12, ty, &t, fg);
+                    if editing.is_some() {
+                        cv.fill(r.x + 13 + tw, ty, 2, fh, accent);
+                    }
+                    if swatch && let Ok(c) = parse_color(text) {
+                        let d = r.h - 6;
+                        let sx = r.x - d - 12;
+                        cv.round_rect(sx, r.y + 3, d, d, d / 2, c);
+                        cv.round_outline(sx, r.y + 3, d, d, d / 2, 1, mix(c, fg, 0.35));
                     }
                     hits.push((r, Hit::Row(i)));
+                }
+                Ctl::Wallpapers(sel) => {
+                    let (tw, th) = self.thumb_size();
+                    if self.thumbs.first().map(|t| (t.w as i32, t.h as i32)) != Some((tw, th)) {
+                        self.thumbs = (0..scenery::PRESETS.len())
+                            .map(|k| {
+                                let mut t = Canvas::new(tw as usize, th as usize, 0);
+                                scenery::paint_tile(k, &mut t);
+                                t
+                            })
+                            .collect();
+                    }
+                    for (k, t) in self.thumbs.iter().enumerate() {
+                        let (col, line) = ((k % THUMBS) as i32, (k / THUMBS) as i32);
+                        let r = Rect::new(x0 + CARD + col * (tw + 12), y + CARD - 4 + line * (th + fh + 18), tw, th);
+                        cv.blit_scaled(&t.px, t.w, t.h, r, 10);
+                        let on = *sel == Some(k);
+                        if on {
+                            cv.round_outline(r.x - 3, r.y - 3, r.w + 6, r.h + 6, 13, 2, accent);
+                            let d = 22;
+                            let (bx, by) = (r.x + r.w - d - 6, r.y + r.h - d - 6);
+                            cv.round_rect(bx, by, d, d, d / 2, accent);
+                            crate::icons::draw(&mut cv, "check", bx + 4, by + 4, d - 8, accent_fg);
+                        } else {
+                            cv.round_edge(r.x, r.y, r.w, r.h, 10, 0xffffff, 70, 30);
+                        }
+                        let name = scenery::PRESETS[k].0;
+                        let name = format!("{}{}", name[..1].to_uppercase(), &name[1..]);
+                        let nw = self.font.text_width(&name);
+                        let c = if on { fg } else { dim };
+                        cv.text_at(&mut self.font, r.x + (tw - nw) / 2, r.y + th + 5, &name, c);
+                        hits.push((Rect::new(r.x, r.y, tw, th + fh + 8), Hit::Button(i, k)));
+                    }
+                    if focused {
+                        cv.round_outline(x0 + 4, y + 4, cw - 8, rh - 8, 12, 1, accent);
+                    }
                 }
                 _ => {}
             }
@@ -1274,8 +1480,8 @@ impl App {
 
         // monitor arrangement
         if let Some(a) = mon_area {
-            cv.round_rect(a.x, a.y, a.w, a.h, 10, mix(bg, side, 0.6));
-            cv.round_outline(a.x, a.y, a.w, a.h, 10, 1, mix(bg, fg, 0.12));
+            cv.round_rect_alpha(a.x, a.y, a.w, a.h, 14, 0x000000, 50);
+            cv.round_edge(a.x, a.y, a.w, a.h, 14, 0xffffff, 36, 14);
             let on: Vec<usize> = (0..self.mons.len()).filter(|&i| self.mons[i].enabled).collect();
             let off: Vec<usize> = (0..self.mons.len()).filter(|&i| !self.mons[i].enabled).collect();
             let (mut bx0, mut by0, mut bx1, mut by1) = (0, 0, 1, 1);
@@ -1313,60 +1519,56 @@ impl App {
                     ((mh as f64 * s).round() as i32).max(14),
                 );
                 let sel = i == self.mon_sel;
-                let (fill, fill_bot) = if !m.enabled {
-                    (mix(bg, fg, 0.05), mix(bg, fg, 0.02))
+                let fill = if !m.enabled {
+                    mix(bg, fg, 0.05)
                 } else if sel {
-                    (mix(field, accent, 0.40), mix(field, accent, 0.25))
+                    mix(field, accent, 0.40)
                 } else {
-                    (mix(field, 0xffffff, 0.05), mix(field, 0x000000, 0.12))
+                    field
                 };
-                if sel {
-                    cv.round_glow(r.x - 2, r.y - 2, r.w + 4, r.h + 4, 7, accent, 60, 7.0);
-                }
-                cv.round_rect_v(r.x, r.y, r.w, r.h, 6, fill, fill_bot);
-                cv.round_outline(r.x, r.y, r.w, r.h, 6, if sel { 2 } else { 1 }, if sel { accent } else { dim });
-                let name = self.font.truncate(&m.name, r.w - 12);
-                cv.text_at(&mut self.font, r.x + 6, r.y + 6, &name, fg);
+                cv.round_rect(r.x, r.y, r.w, r.h, 8, fill);
+                cv.round_outline(r.x, r.y, r.w, r.h, 8, if sel { 2 } else { 1 }, if sel { accent } else { dim });
+                let name = self.font.truncate(&m.name, r.w - 20);
+                cv.text_at(&mut self.font, r.x + 10, r.y + 8, &name, fg);
                 let detail = if m.enabled {
                     let rate = if m.rate > 0.0 { format!(" {:.0} Hz", m.rate) } else { String::new() };
                     format!("{}×{}{rate}{}", m.w, m.h, if m.primary { " ★" } else { "" })
                 } else {
                     "off".into()
                 };
-                let d = self.font.truncate(&detail, r.w - 12);
+                let d = self.font.truncate(&detail, r.w - 20);
                 if r.h > 2 * fh + 14 {
-                    cv.text_at(&mut self.font, r.x + 6, r.y + 10 + fh, &d, dim);
+                    cv.text_at(&mut self.font, r.x + 10, r.y + 11 + fh, &d, mix(fg, fill, 0.25));
                 }
                 hits.push((r, Hit::Mon(i)));
             }
         }
 
-        // sidebar (over the rows, which may scroll under it)
-        cv.round_rect_v(0, 0, SIDEBAR, h, 0, mix(side, accent, 0.06), mix(side, 0x000000, 0.16));
-        cv.fill(SIDEBAR - 1, 0, 1, h, mix(side, fg, 0.10));
-        cv.text_at(&mut self.title_font, 20, 18, "Settings", fg);
-        cv.round_rect_v(20, 18 + self.title_font.height + 4, 36, 3, 2, accent_top, accent);
+        // sidebar
+        cv.text_at(&mut self.title_font, 24, 24, "Settings", fg);
         for (i, (_, name)) in PANELS.iter().enumerate() {
-            let r = Rect::new(10, 76 + i as i32 * (fh + 22), SIDEBAR - 20, fh + 16);
-            if i == self.panel {
-                cv.round_glow(r.x, r.y, r.w, r.h, 10, accent, 60, 6.0);
-                cv.round_rect_v(r.x, r.y, r.w, r.h, 10, accent_top, accent_bot);
+            let r = Rect::new(12, 24 + self.title_font.height + 20 + i as i32 * (fh + 24), SIDEBAR - 25, fh + 20);
+            let on = i == self.panel;
+            if on {
+                cv.round_rect(r.x, r.y, r.w, r.h, 11, accent);
             }
-            let ty = r.y + (r.h - fh) / 2;
-            cv.text_at(
-                &mut self.font,
-                r.x + 14,
-                ty,
-                name,
-                if i == self.panel { accent_fg } else { mix(fg, dim, 0.25) },
-            );
+            let c = if on { accent_fg } else { mix(fg, dim, 0.2) };
+            let k = fh.max(16);
+            crate::icons::draw(&mut cv, ICONS[i], r.x + 12, r.y + (r.h - k) / 2, k, c);
+            let t = self.font.truncate(name, r.w - k - 34);
+            cv.text_at(&mut self.font, r.x + 12 + k + 10, r.y + (r.h - fh) / 2, &t, c);
             hits.push((r, Hit::Panel(i)));
         }
 
-        // status line
-        let sh = fh + 14;
-        cv.round_rect_v(0, h - sh, w, sh, 0, mix(side, fg, 0.04), mix(side, 0x000000, 0.12));
-        cv.fill(0, h - sh, w, 1, mix(side, fg, 0.12));
+        // status line: on the plain backdrop, as the rows scroll under it
+        let sh = fh + 18;
+        if clean.len() == cv.px.len() {
+            for y in (h - sh).max(0)..h {
+                let (a, b) = ((y * w + SIDEBAR.min(w)) as usize, ((y + 1) * w) as usize);
+                cv.px[a..b].copy_from_slice(&clean[a..b]);
+            }
+        }
+        cv.shade(SIDEBAR, h - sh, w - SIDEBAR, 1, 0xffffff, 20);
         let (msg, err) = match &self.status {
             Some((m, e)) => (m.clone(), *e),
             None => {
@@ -1380,8 +1582,10 @@ impl App {
                 (format!("Changes apply right away and are saved to {path}"), false)
             }
         };
-        let t = self.font.truncate(&msg, w - 24);
-        cv.text_at(&mut self.font, 12, h - sh + 7, &t, if err { urgent } else { dim });
+        let t = self.font.truncate(&msg, w - SIDEBAR - 2 * MARGIN);
+        // rows scrolled under the status line can't be clicked there
+        hits.push((Rect::new(SIDEBAR, h - sh, w - SIDEBAR, sh), Hit::Nothing));
+        cv.text_at(&mut self.font, SIDEBAR + MARGIN, h - sh + 9, &t, if err { urgent } else { dim });
 
         // popup
         if let Some(pp) = &self.popup {
@@ -1391,24 +1595,27 @@ impl App {
                 300,
                 fh + 8,
             ));
-            let ih = fh + 12;
+            let ih = fh + 14;
             let n = pp.opts.len().min(12);
             let pw = anchor.w.max(220);
-            let mut py = anchor.y + anchor.h + 2;
-            if py + n as i32 * ih > h - sh {
-                py = (anchor.y - 2 - n as i32 * ih).max(4);
+            let list_h = n as i32 * ih + 12;
+            let mut py = anchor.y + anchor.h + 6;
+            if py + list_h > h - sh {
+                py = (anchor.y - 6 - list_h).max(4);
             }
-            let r = Rect::new(anchor.x, py, pw, n as i32 * ih);
-            cv.round_glow(r.x - 1, r.y - 1, r.w + 2, r.h + 2, 10, mix(side, 0x000000, 0.7), 130, 10.0);
-            cv.round_rect(r.x - 1, r.y - 1, r.w + 2, r.h + 2, 10, accent);
-            cv.round_rect_v(r.x, r.y, r.w, r.h, 9, mix(side, 0xffffff, 0.07), mix(side, 0x000000, 0.05));
+            let r = Rect::new((anchor.x + anchor.w - pw).max(SIDEBAR + 4), py, pw, list_h);
+            cv.round_shadow(r.x, r.y + 4, r.w, r.h, 12, 120, 18);
+            // nearly opaque: it lies over text
+            let at = self.origin.unwrap_or_default();
+            let pane = Pane { tint: mix(side, fg, 0.05), opacity: self.tint.max(0.88), radius: 12 };
+            self.glass.pane(&mut cv, at, r, pane);
             for (k, o) in pp.opts.iter().enumerate().skip(pp.top).take(n) {
-                let iy = r.y + (k - pp.top) as i32 * ih;
+                let iy = r.y + 6 + (k - pp.top) as i32 * ih;
                 if k == pp.sel {
-                    cv.round_rect_v(r.x + 2, iy + 1, r.w - 4, ih - 2, 6, accent_top, accent_bot);
+                    cv.round_rect(r.x + 6, iy, r.w - 12, ih, 8, accent);
                 }
-                let t = self.font.truncate(o, r.w - 20);
-                cv.text_at(&mut self.font, r.x + 10, iy + 6, &t, if k == pp.sel { accent_fg } else { fg });
+                let t = self.font.truncate(o, r.w - 36);
+                cv.text_at(&mut self.font, r.x + 18, iy + 7, &t, if k == pp.sel { accent_fg } else { fg });
                 hits.push((Rect::new(r.x, iy, r.w, ih), Hit::Popup(k)));
             }
             self.popup_rect = r;
@@ -1427,7 +1634,8 @@ impl App {
     }
 
     fn slider_value(track: Rect, x: i32, min: f64, max: f64, step: f64) -> f64 {
-        let k = ((x - track.x) as f64 / track.w.max(1) as f64).clamp(0.0, 1.0);
+        // (the 16 px knob's centre travels inside the track)
+        let k = ((x - track.x - 8) as f64 / (track.w - 16).max(1) as f64).clamp(0.0, 1.0);
         let v = min + (max - min) * k;
         ((v / step).round() * step).clamp(min, max)
     }
@@ -1658,6 +1866,14 @@ impl App {
                             }
                         }
                     }
+                    Ctl::Wallpapers(sel) => {
+                        let n = scenery::PRESETS.len();
+                        let k = match sel {
+                            Some(k) => (k + if d > 0.0 { 1 } else { n - 1 }) % n,
+                            None => 0,
+                        };
+                        self.act(i, Act::Press(k));
+                    }
                     Ctl::Toggle(on) if *on != (d > 0.0) => {
                         self.act(i, Act::Toggle(d > 0.0));
                     }
@@ -1683,7 +1899,7 @@ impl App {
     }
 
     fn ensure_visible(&mut self, row: usize) {
-        let mut y = 24 + self.font.height + 22;
+        let mut y = self.rows_top();
         for i in 0..row {
             y += self.row_h(&self.rows[i]);
         }
@@ -1703,13 +1919,22 @@ impl App {
         use std::os::fd::AsRawFd;
         let fd = self.conn.stream().as_raw_fd();
         let mut dirty = true;
+        let mut early = None;
         while self.running {
-            while let Ok(Some(ev)) = self.conn.poll_for_event() {
+            while let Some(ev) = early.take().or_else(|| self.conn.poll_for_event().ok().flatten()) {
                 dirty = true;
                 match ev {
                     Event::Expose(_) => {}
+                    Event::PropertyNotify(e) if e.window == self.root => {
+                        if e.atom == self.rootpmap {
+                            self.read_glass();
+                        }
+                    }
                     Event::ConfigureNotify(e) if e.window == self.win => {
                         self.size = (e.width as i32, e.height as i32);
+                        self.origin = None;
+                        let max = (self.content_h - self.content_rect().h).max(0);
+                        self.scroll = self.scroll.clamp(0, max);
                     }
                     Event::ButtonPress(e) => self.press(e.event_x as i32, e.event_y as i32, e.detail),
                     Event::MotionNotify(e) => self.motion(e.event_x as i32, e.event_y as i32),
@@ -1759,6 +1984,12 @@ impl App {
             if dirty {
                 self.draw();
                 dirty = false;
+            }
+            // Events read while waiting for a reply or writing are already in
+            // our queue, and poll() wouldn't wake up for them.
+            early = self.conn.poll_for_event().ok().flatten();
+            if early.is_some() {
+                continue;
             }
             let wait = if self.pending.is_some() { 250 } else { 1000 };
             let mut fds = [libc::pollfd { fd, events: libc::POLLIN, revents: 0 }];

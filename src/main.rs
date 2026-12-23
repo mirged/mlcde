@@ -6,7 +6,10 @@ mod compositor;
 mod config;
 mod dbus;
 mod draw;
+mod fullscreen;
 mod gamemode;
+mod glass;
+mod icons;
 mod input;
 mod ipc;
 mod keys;
@@ -18,6 +21,7 @@ mod menu;
 mod notify;
 mod outputs;
 mod procs;
+mod scenery;
 mod settings;
 mod shot;
 mod telemetry;
@@ -47,6 +51,9 @@ USAGE:
                                window, monitor or screen
     mlcde settings [PANEL]     open the settings window (sound, mouse, monitors,
                                keyboard, appearance, power)
+    mlcde wallpapers [DIR [WxH]]
+                               list the built-in wallpapers, or write them to DIR as
+                               seamless PNG tiles (2560x1440 unless a size is given)
     mlcde stats                main-loop latency of the running instance
     mlcde telemetry-report [FILE]
                                compare classic vs tectonic mode from the telemetry log
@@ -158,6 +165,13 @@ fn main() {
             "settings" => {
                 if let Err(e) = settings::run(args.next()) {
                     die(&e);
+                }
+                return;
+            }
+            "wallpapers" => {
+                match scenery::export(args.next().as_deref(), args.next().as_deref()) {
+                    Ok(out) => print!("{out}"),
+                    Err(e) => die(&e),
                 }
                 return;
             }

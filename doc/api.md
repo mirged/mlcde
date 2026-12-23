@@ -47,19 +47,21 @@ again later (from a key binding, or `mlcde msg`) applies the change live.
 | `smart_borders`, `smart_gaps` | true, false | no border / gap for a lone window |
 | `focus_follows_mouse` | true | focus the window under the pointer |
 | `click_to_focus` | true | a click focuses (and is passed on) |
+| `fullscreen_on_open` | `"games"` | windows that open fullscreen by themselves: `"allow"`, `"games"` (only games), `"deny"` |
 | `focus_stealing` | `"urgent"` | an app asking for focus: `"allow"`, `"urgent"` (mark it), `"deny"` |
 | `master_ratio`, `master_count` | 0.55, 1 | classic tiling |
 | `default_layout` | `"tile"` | classic layout of new workspaces |
 | `workspaces` | `{"1",…,"9"}` | names |
 | `font`, `font_size` | `{"sans","monospace"}`, 14 | fontconfig names or paths; later ones are fallbacks |
 | `background` | `"#1e1e2e"` | desktop colour; `false` leaves the root window alone |
-| `wallpaper` | none | `"~/wall.jpg"` or `{ path=, mode="fill"\|"fit"\|"stretch"\|"center"\|"tile", color= }` |
+| `glass` | 0.62 | how solid the bar, menus and popups are: 0 clear … 1 (or `false`) a plain colour |
+| `wallpaper` | none; `"preset:aurora"` with `load_defaults()` | `"preset:NAME"` (`aurora dusk tide dunes nebula silk topo mist`), `"~/wall.jpg"` or `{ path=, mode="fill"\|"fit"\|"stretch"\|"center"\|"tile", color= }` |
 | `colors` | Catppuccin | `border_normal border_focus border_urgent bar_bg bar_fg accent_bg accent_fg dim_fg urgent_bg urgent_fg menu_bg menu_fg menu_sel_bg menu_sel_fg` |
-| `bar` | | `enabled position("top"/"bottom") height padding left center right separator hide_empty_workspaces tray_monitor tray_icon_size` |
+| `bar` | | `enabled position("top"/"bottom") style("floating"/"full") height padding left center right separator hide_empty_workspaces tray_monitor tray_icon_size` |
 | `tectonic` | | `gap iterations animation_ms pan_step push_radius min_width min_height spawn` |
 | `zoom` | | `thumbnails min_scale step animation_ms refresh_ms` |
 | `screenshot` | | `dir save clipboard` |
-| `compositor` | | `backend("none"/"gl") vsync unredirect_fullscreen` |
+| `compositor` | | `backend("none"/"gl") vsync unredirect_fullscreen corner_radius shadows` |
 | `idle` | | `lock_after dpms_after locker` (seconds; 0 = never) |
 | `outputs` | | per-output rules, see [de.output](#settings) |
 | `log` | | `level stderr targets` |
@@ -285,10 +287,14 @@ de.bar.widget {
 de.config { bar = { right = { "tray", "load", "weather", "clock" } } }
 ```
 
+A segment can have an `icon`, drawn before its text: `cpu memory battery[:LEVEL]
+charging volume muted clock search mouse monitor keyboard palette power bell
+alert camera check` or a layout name, e.g. `{ icon = "bell", text = "3" }`.
+
 ## Menus
 
 `de.menu{ prompt=, items={...}, on_select=fn(text, index), on_cancel=fn,
-allow_custom=bool }`: a dmenu-like prompt over the bar. `index` is nil for
+allow_custom=bool }`: a search palette in the middle of the screen, for keyboard and mouse. `index` is nil for
 typed text (Shift+Return, or no match with `allow_custom`).
 
 `de.launcher{ prompt=, terminal=, commands=false }`: applications from

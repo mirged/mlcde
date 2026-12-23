@@ -22,6 +22,7 @@ de.is_restart = false
 ---@class de.BarConfig
 ---@field enabled? boolean
 ---@field position? "top"|"bottom"
+---@field style? "floating"|"full" rounded islands, or one strip
 ---@field height? integer 0 = fit the font
 ---@field padding? integer
 ---@field left? string[] widget names: workspaces, layout, title, status, radar, tray, or your own
@@ -30,7 +31,7 @@ de.is_restart = false
 ---@field separator? string
 ---@field hide_empty_workspaces? boolean
 ---@field tray_monitor? integer which monitor's bar shows the tray (1-based)
----@field tray_icon_size? integer 0 = bar height - 4
+---@field tray_icon_size? integer 0 = fit the bar
 
 ---@class de.Colors
 ---@field border_normal? de.Color
@@ -74,6 +75,8 @@ de.is_restart = false
 ---@field backend? "none"|"gl"
 ---@field vsync? boolean
 ---@field unredirect_fullscreen? boolean
+---@field corner_radius? integer rounded window corners, pixels (0 = square)
+---@field shadows? boolean
 
 ---@class de.IdleConfig
 ---@field lock_after? integer seconds idle before locking (0 = never); needs a locker
@@ -121,6 +124,7 @@ de.is_restart = false
 ---@field smart_gaps? boolean
 ---@field focus_follows_mouse? boolean
 ---@field click_to_focus? boolean
+---@field fullscreen_on_open? "allow"|"games"|"deny" windows that open fullscreen by themselves
 ---@field focus_stealing? "allow"|"urgent"|"deny" what happens when an app asks for focus
 ---@field master_ratio? number
 ---@field master_count? integer
@@ -129,7 +133,8 @@ de.is_restart = false
 ---@field font? string|string[] fontconfig names or paths; later ones are fallbacks
 ---@field font_size? number pixels
 ---@field background? de.Color|false desktop colour; false leaves the root window alone
----@field wallpaper? string|de.WallpaperConfig|false
+---@field wallpaper? string|de.WallpaperConfig|false "preset:aurora" (dusk, tide, dunes, nebula, silk, topo, mist) or a PNG/JPEG file
+---@field glass? number|boolean 0 = clear glass, 1 or false = solid colours
 ---@field colors? de.Colors
 ---@field bar? de.BarConfig
 ---@field tectonic? de.TectonicConfig
@@ -522,7 +527,7 @@ function de.zoom.swap_master() end
 ------------------------------------------------------------------------
 -- Bar, menus, widgets
 
----@alias de.Segment string|{text: string, fg?: de.Color, bg?: de.Color}
+---@alias de.Segment string|{text?: string, icon?: string, fg?: de.Color, bg?: de.Color}
 ---@alias de.WidgetValue de.Segment|de.Segment[]
 
 ---@class de.Widget
@@ -680,6 +685,8 @@ de.settings.enabled = true
 de.settings.path = ""
 ---@type table
 de.settings.data = {}
+---@return string? panel the settings app was asked to show
+function de.settings.take_panel() end
 function de.settings.load() end
 function de.settings.save() end
 ---@param section "input"|"keyboard"|"audio"|"outputs"|"power"|"appearance"

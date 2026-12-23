@@ -280,6 +280,7 @@ fn settle(lua: &Lua, core: &Shared) -> bool {
                 core.borrow_mut().regrab();
             }
             if core.borrow().dirty_layout {
+                core.borrow_mut().one_fullscreen_each();
                 arrange(lua, core);
                 arranged = true;
             }

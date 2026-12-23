@@ -48,9 +48,7 @@ impl Core {
             Some(true) => Some(self.game_window().or(self.focused)),
             None => self.game_window().map(Some),
         };
-        let mon = |c: &Core, w: Option<Window>| {
-            w.and_then(|w| c.clients.get(&w)).and_then(|cl| c.ws_monitor(cl.ws)).unwrap_or(c.mon)
-        };
+        let mon = |c: &Core, w: Option<Window>| w.and_then(|w| c.win_monitor(w)).unwrap_or(c.mon);
         let next = want.map(|w| (w, mon(self, w)));
         if next == self.game.active {
             return;

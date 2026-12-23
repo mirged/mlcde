@@ -55,6 +55,8 @@ pub struct Wallpaper {
 pub struct BarConfig {
     pub enabled: bool,
     pub top: bool,
+    /// Separate rounded islands rather than one strip.
+    pub floating: bool,
     pub height: u16, // 0 = derived from font
     pub padding: i32,
     pub left: Vec<String>,
@@ -130,6 +132,9 @@ pub enum Backend {
 pub struct CompositorConfig {
     pub backend: Backend,
     pub vsync: bool,
+    /// Rounded window corners, pixels (0: square).
+    pub corner_radius: u16,
+    pub shadows: bool,
     /// Stop compositing while a fullscreen window covers the whole screen.
     pub unredirect_fullscreen: bool,
 }
@@ -194,6 +199,8 @@ pub struct Config {
     pub focus_follows_mouse: bool,
     pub click_to_focus: bool,
     pub focus_stealing: FocusStealing,
+    /// Windows that open fullscreen by themselves (see fullscreen.rs).
+    pub fullscreen_on_open: crate::fullscreen::OnOpen,
     pub master_ratio: f32,
     pub master_count: usize,
     pub default_layout: String,
@@ -202,6 +209,8 @@ pub struct Config {
     pub font_size: f32,
     pub background: Option<u32>,
     pub wallpaper: Wallpaper,
+    /// How much of a surface's own colour covers the glass, 0..=1 (1: no glass).
+    pub glass: f32,
     /// Monitor rules applied at startup and on hotplug (`outputs = {...}`).
     pub outputs: Vec<crate::outputs::Rule>,
     pub colors: Colors,
@@ -224,7 +233,13 @@ impl Default for Config {
             },
             zoom: ZoomConfig { thumbnails: true, min_scale: 0.05, step: 1.25, animation_ms: 150, refresh_ms: 1000 },
             screenshot: ScreenshotConfig { dir: None, save: true, clipboard: true },
-            compositor: CompositorConfig { backend: Backend::None, vsync: true, unredirect_fullscreen: true },
+            compositor: CompositorConfig {
+                backend: Backend::None,
+                vsync: true,
+                corner_radius: 12,
+                shadows: true,
+                unredirect_fullscreen: true,
+            },
             idle: IdleConfig::default(),
             telemetry: false,
             notifications: NotifyConfig::default(),
@@ -238,6 +253,7 @@ impl Default for Config {
             focus_follows_mouse: true,
             click_to_focus: true,
             focus_stealing: FocusStealing::Urgent,
+            fullscreen_on_open: crate::fullscreen::OnOpen::Games,
             master_ratio: 0.55,
             master_count: 1,
             default_layout: "tile".into(),
@@ -246,6 +262,7 @@ impl Default for Config {
             font_size: 14.0,
             background: Some(0x1e1e2e),
             wallpaper: Wallpaper::default(),
+            glass: 0.62,
             outputs: vec![],
             colors: Colors {
                 border_normal: 0x45475a,
@@ -266,8 +283,9 @@ impl Default for Config {
             bar: BarConfig {
                 enabled: true,
                 top: true,
+                floating: true,
                 height: 0,
-                padding: 8,
+                padding: 9,
                 left: vec!["workspaces".into(), "layout".into()],
                 center: vec!["title".into()],
                 right: vec!["status".into()],
@@ -398,6 +416,12 @@ impl Config {
                         }
                     }
                 }
+                "fullscreen_on_open" => {
+                    let s = string(v).map_err(err)?;
+                    self.fullscreen_on_open = crate::fullscreen::OnOpen::parse(&s).ok_or_else(|| {
+                        mlua::Error::runtime(format!("config.fullscreen_on_open: '{s}' (allow|games|deny)"))
+                    })?;
+                }
                 "master_ratio" => self.master_ratio = num(v).map_err(err)? as f32,
                 "master_count" => self.master_count = num(v).map_err(err)? as usize,
                 "default_layout" | "layout" => self.default_layout = string(v).map_err(err)?,
@@ -419,8 +443,21 @@ impl Config {
                 }
                 "background" => {
                     self.background = match v {
-                        Value::Nil | Value::Boolean(false) => None,
+                        Value::Nil | Value::Boolean(false) => {
+                            // leave the root window alone: also drops the default wallpaper
+                            if !t.contains_key("wallpaper")? {
+                                self.wallpaper = Wallpaper::default();
+                            }
+                            None
+                        }
                         v => Some(color(v).map_err(err)?),
+                    }
+                }
+                "glass" => {
+                    self.glass = match v {
+                        Value::Boolean(false) => 1.0,
+                        Value::Boolean(true) => 0.62,
+                        v => num(v).map_err(err)?.clamp(0.0, 1.0) as f32,
                     }
                 }
                 "wallpaper" => self.wallpaper = parse_wallpaper(v, &self.wallpaper).map_err(err)?,
@@ -509,6 +546,8 @@ impl Config {
                     }
                 }
                 "vsync" => c.vsync = boolean(v).map_err(err)?,
+                "corner_radius" => c.corner_radius = num(v).map_err(err)?.clamp(0.0, 64.0) as u16,
+                "shadows" => c.shadows = boolean(v).map_err(err)?,
                 "unredirect_fullscreen" => c.unredirect_fullscreen = boolean(v).map_err(err)?,
                 _ => return Err(mlua::Error::runtime(format!("unknown compositor option '{k}'"))),
             }
@@ -607,6 +646,8 @@ impl Config {
         let c = lua.create_table()?;
         c.set("backend", if self.compositor.backend == Backend::Gl { "gl" } else { "none" })?;
         c.set("vsync", self.compositor.vsync)?;
+        c.set("corner_radius", self.compositor.corner_radius)?;
+        c.set("shadows", self.compositor.shadows)?;
         c.set("unredirect_fullscreen", self.compositor.unredirect_fullscreen)?;
         t.set("compositor", c)?;
         let i = lua.create_table()?;
@@ -631,6 +672,7 @@ impl Config {
         t.set("focus_follows_mouse", self.focus_follows_mouse)?;
         t.set("click_to_focus", self.click_to_focus)?;
         t.set("focus_stealing", self.focus_stealing.name())?;
+        t.set("fullscreen_on_open", self.fullscreen_on_open.name())?;
         t.set("master_ratio", self.master_ratio)?;
         t.set("master_count", self.master_count)?;
         t.set("default_layout", self.default_layout.clone())?;
@@ -650,6 +692,7 @@ impl Config {
             wp.set("color", hex(c))?;
         }
         t.set("wallpaper", wp)?;
+        t.set("glass", (self.glass as f64 * 100.0).round() / 100.0)?;
         let c = &self.colors;
         let col = lua.create_table()?;
         for (k, v) in [
@@ -675,6 +718,7 @@ impl Config {
         let bar = lua.create_table()?;
         bar.set("enabled", b.enabled)?;
         bar.set("position", if b.top { "top" } else { "bottom" })?;
+        bar.set("style", if b.floating { "floating" } else { "full" })?;
         bar.set("height", b.height)?;
         bar.set("padding", b.padding)?;
         bar.set("left", b.left.clone())?;
@@ -702,6 +746,13 @@ impl Config {
                         o => return Err(mlua::Error::runtime(format!("bar.position: '{o}' (top|bottom)"))),
                     }
                 }
+                "style" => {
+                    b.floating = match string(v).map_err(err)?.as_str() {
+                        "floating" => true,
+                        "full" => false,
+                        o => return Err(mlua::Error::runtime(format!("bar.style: '{o}' (floating|full)"))),
+                    }
+                }
                 "height" => b.height = num(v).map_err(err)? as u16,
                 "padding" => b.padding = num(v).map_err(err)? as i32,
                 "left" => b.left = string_list(v).map_err(err)?,
@@ -718,21 +769,26 @@ impl Config {
     }
 }
 
+fn wallpaper_path(p: String) -> mlua::Result<Option<String>> {
+    if let Some(Err(e)) = crate::scenery::preset(&p) {
+        return Err(mlua::Error::runtime(e));
+    }
+    Ok(Some(p).filter(|p| !p.is_empty()))
+}
+
 /// `wallpaper = "~/wall.png"`, `wallpaper = { path, mode, color }`, or
 /// `false`/`nil` for none. A path or a table updates only the fields it gives,
 /// keeping the rest of the current wallpaper (path, mode, colour).
 fn parse_wallpaper(v: Value, current: &Wallpaper) -> mlua::Result<Wallpaper> {
     match v {
         Value::Nil | Value::Boolean(false) => Ok(Wallpaper::default()),
-        Value::String(s) => {
-            Ok(Wallpaper { path: Some(s.to_str()?.to_string()).filter(|p| !p.is_empty()), ..current.clone() })
-        }
+        Value::String(s) => Ok(Wallpaper { path: wallpaper_path(s.to_str()?.to_string())?, ..current.clone() }),
         Value::Table(t) => {
             let mut w = current.clone();
             for pair in t.pairs::<String, Value>() {
                 let (k, v) = pair?;
                 match k.as_str() {
-                    "path" => w.path = Some(string(v)?).filter(|p| !p.is_empty()),
+                    "path" => w.path = wallpaper_path(string(v)?)?,
                     "mode" => w.mode = crate::wallpaper::Mode::parse(&string(v)?).map_err(mlua::Error::runtime)?,
                     "color" => w.color = Some(color(v)?),
                     _ => return Err(mlua::Error::runtime(format!("unknown wallpaper option '{k}'"))),

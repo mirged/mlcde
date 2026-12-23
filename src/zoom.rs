@@ -23,6 +23,7 @@ use x11rb::protocol::xproto::*;
 use x11rb::wrapper::ConnectionExt as _;
 
 use crate::draw::{Canvas, mix};
+use crate::glass::Pane;
 use crate::keys;
 use crate::layout::Rect;
 use crate::thumbs::Thumb;
@@ -215,6 +216,8 @@ pub struct ZoomView {
     next_capture: Option<Instant>,
     captures: u32,
     last_click: Option<(Instant, i32, i32)>,
+    /// The frosted desktop behind everything, kept as it is the same in every frame.
+    back: Vec<u32>,
 }
 
 const GRIP: i32 = 6;
@@ -229,7 +232,7 @@ impl Core {
     // Geometry of the overlay's world
 
     fn header_h(&self) -> i32 {
-        self.font.height + 12
+        self.font.height + 34
     }
 
     /// Classic exposé: the tile of workspace `k` in virtual world units.
@@ -464,6 +467,7 @@ impl Core {
             next_capture: redirected.then(|| Instant::now() + Duration::from_millis(80)),
             captures: 0,
             last_click: None,
+            back: vec![],
         });
         self.last_stack.clear();
         self.dirty_layout = true;
@@ -769,6 +773,14 @@ impl Core {
     // ------------------------------------------------------------------
     // Drawing
 
+    /// The wallpaper or the colours changed: compute the backdrop again.
+    pub fn zoom_new_backdrop(&mut self) {
+        if let Some(z) = self.zoom.as_mut() {
+            z.back.clear();
+            self.dirty_zoom = true;
+        }
+    }
+
     pub fn draw_zoom(&mut self) {
         self.dirty_zoom = false;
         let Some(z) = self.zoom.as_ref() else { return };
@@ -785,7 +797,17 @@ impl Core {
         let canvas_r = Rect::new(0, 0, cw, ch);
         let items = self.zoom_items();
         let thumbs = std::mem::take(&mut self.zoom.as_mut().unwrap().thumbs);
+        let origin = self.monitors.get(mi).map_or((0, 0), |m| (m.rect.x, m.rect.y));
+        let back = std::mem::take(&mut self.zoom.as_mut().unwrap().back);
         let mut cv = Canvas::new(cw.max(1) as usize, ch.max(1) as usize, bg);
+        if back.len() == cv.px.len() {
+            cv.px.copy_from_slice(&back);
+        } else {
+            let p = Pane { tint: col.bar_bg, opacity: self.cfg.glass * 0.7, radius: 0 };
+            self.glass.fill(&mut cv, origin, canvas_r, p, 0.0);
+        }
+        let back = if back.len() == cv.px.len() { back } else { cv.px.clone() };
+        let soft = mix(col.dim_fg, col.bar_fg, 0.30);
         let mut hits: Vec<(Rect, Hit)> = vec![];
         let fh = self.font.height;
 
@@ -796,43 +818,42 @@ impl Core {
                     continue;
                 }
                 let shown = self.monitors.iter().any(|m| m.ws == k);
-                cv.round_rect_v(t.x, t.y, t.w, t.h, 10, mix(bg, col.bar_bg, 0.45), mix(bg, col.bar_bg, 0.85));
-                cv.round_outline(
-                    t.x,
-                    t.y,
-                    t.w,
-                    t.h,
-                    10,
-                    if shown { 2 } else { 1 },
-                    if shown { col.accent_bg } else { col.dim_fg },
-                );
+                cv.round_rect_alpha(t.x, t.y, t.w, t.h, 14, if shown { col.accent_bg } else { 0xffffff }, 20);
+                if shown {
+                    cv.round_outline(t.x, t.y, t.w, t.h, 14, 2, col.accent_bg);
+                } else {
+                    cv.round_edge(t.x, t.y, t.w, t.h, 14, 0xffffff, 60, 24);
+                }
+                // the workspace's name, seen while it is empty
+                let name = &self.workspaces[k].name;
+                let nw = self.font.text_width(name);
+                if t.h > 3 * fh && t.w > nw + 24 {
+                    let c = if shown { col.accent_bg } else { soft };
+                    cv.text_at(&mut self.font, t.x + (t.w - nw) / 2, t.y + (t.h - fh) / 2, name, c);
+                }
                 hits.push((t, Hit::Tile(k)));
             }
         } else {
             // origin crosshair
             let (ox, oy) = view.to_screen(0.0, 0.0);
-            let faint = mix(bg, col.dim_fg, 0.2);
-            cv.fill(ox.round() as i32, 0, 1, ch, faint);
-            cv.fill(0, oy.round() as i32, cw, 1, faint);
+            cv.shade(ox.round() as i32, 0, 1, ch, 0xffffff, 22);
+            cv.shade(0, oy.round() as i32, cw, 1, 0xffffff, 22);
             // districts: what the zoomed monitor would see from each bookmark
             let wa = self.work_area(mi);
             let marks: Vec<(u32, Bookmark)> = self.world.bookmarks.iter().map(|(n, b)| (*n, b.clone())).collect();
             for (n, b) in marks {
                 let m = view.rect(&Rect::new(b.x + wa.x, b.y + wa.y, wa.w, wa.h));
-                cv.outline(m.x, m.y, m.w, m.h, 1, mix(bg, col.dim_fg, 0.6));
+                cv.round_edge(m.x, m.y, m.w, m.h, 12, 0xffffff, 70, 40);
                 let label = if b.name.is_empty() { n.to_string() } else { format!("{n} {}", b.name) };
-                let lw = self.font.text_width(&label) + 12;
-                let lr = Rect::new(m.x, m.y - fh - 6, lw, fh + 6);
+                let lw = self.font.text_width(&label) + 20;
+                let lr = Rect::new(m.x, m.y - fh - 12, lw, fh + 8);
                 let here = self.world.at_bookmark == Some(n);
-                cv.round_rect(
-                    lr.x,
-                    lr.y,
-                    lr.w,
-                    lr.h,
-                    lr.h / 2,
-                    if here { col.accent_bg } else { mix(bg, col.dim_fg, 0.35) },
-                );
-                cv.text_at(&mut self.font, lr.x + 6, lr.y + 3, &label, if here { col.accent_fg } else { col.bar_fg });
+                if here {
+                    cv.round_rect(lr.x, lr.y, lr.w, lr.h, lr.h / 2, col.accent_bg);
+                } else {
+                    cv.round_rect_alpha(lr.x, lr.y, lr.w, lr.h, lr.h / 2, 0xffffff, 34);
+                }
+                cv.text_at(&mut self.font, lr.x + 10, lr.y + 4, &label, if here { col.accent_fg } else { col.bar_fg });
                 hits.push((lr, Hit::District(n)));
             }
         }
@@ -854,26 +875,32 @@ impl Core {
             } else {
                 col.border_normal
             };
+            let rad = 10.min(m.w / 4).min(m.h / 4);
+            if m.w > 40 {
+                cv.round_shadow(m.x, m.y + 3, m.w, m.h, rad, 90, 12);
+            }
             match thumbs.get(w) {
-                Some(t) => cv.blit_scaled(&t.px, t.w, t.h, m.x, m.y, m.w, m.h),
-                None => cv.fill(m.x, m.y, m.w, m.h, mix(bg, edge, if focused { 0.35 } else { 0.18 })),
+                Some(t) => cv.blit_scaled(&t.px, t.w, t.h, m, rad),
+                None => cv.round_rect(m.x, m.y, m.w, m.h, rad, mix(bg, edge, if focused { 0.35 } else { 0.18 })),
             }
-            let thick = if sel.contains(w) {
-                3
-            } else if focused || c.urgent {
-                2
-            } else {
-                1
-            };
-            cv.round_outline(m.x, m.y, m.w, m.h, 4, thick.min(m.w / 2).max(1), edge);
-            if cursor == Some(*w) {
-                cv.round_outline(m.x - 3, m.y - 3, m.w + 6, m.h + 6, 6, 1, col.accent_bg);
-            }
-            if m.h > fh + 8 && m.w > 40 {
+            if m.h > fh + 16 && m.w > 60 {
+                // the title on a pill inside the window's top edge
                 let label = if c.title.is_empty() { c.class.clone() } else { c.title.clone() };
-                let t = self.font.truncate(&label, m.w - 10);
-                cv.shade(m.x, m.y, m.w, fh + 6, col.bar_bg, if thumbs.contains_key(w) { 190 } else { 120 });
-                cv.text_at(&mut self.font, m.x + 5, m.y + 3, &t, col.bar_fg);
+                let t = self.font.truncate(&label, m.w - 32);
+                let tw = self.font.text_width(&t);
+                cv.round_rect_alpha(m.x + 6, m.y + 6, tw + 20, fh + 6, (fh + 6) / 2, col.bar_bg, 205);
+                cv.text_at(&mut self.font, m.x + 16, m.y + 9, &t, col.bar_fg);
+            }
+            if sel.contains(w) || focused || c.urgent {
+                cv.round_outline(m.x, m.y, m.w, m.h, rad, 2.min(m.w / 2).max(1), edge);
+            } else {
+                cv.round_edge(m.x, m.y, m.w, m.h, rad, 0xffffff, 70, 30);
+            }
+            if sel.contains(w) {
+                cv.round_rect_alpha(m.x, m.y, m.w, m.h, rad, col.accent_bg, 40);
+            }
+            if cursor == Some(*w) {
+                cv.round_outline(m.x - 4, m.y - 4, m.w + 8, m.h + 8, rad + 4, 1, col.accent_bg);
             }
             hits.push((m, Hit::Win(*w)));
         }
@@ -883,36 +910,46 @@ impl Core {
             let (cx, cy) = self.world.camera.target_i();
             for mon in &self.monitors {
                 let m = view.rect(&Rect::new(mon.rect.x + cx, mon.rect.y + cy, mon.rect.w, mon.rect.h));
-                cv.round_outline(m.x - 1, m.y - 1, m.w + 2, m.h + 2, 5, 2, col.accent_bg);
+                cv.round_outline(m.x - 1, m.y - 1, m.w + 2, m.h + 2, 12, 2, col.accent_bg);
             }
         }
         if let Some((a, b)) = band {
             let r = Rect::new(a.0.min(b.0), a.1.min(b.1), (a.0 - b.0).abs(), (a.1 - b.1).abs());
             cv.shade(r.x, r.y, r.w, r.h, col.accent_bg, 50);
-            cv.round_outline(r.x, r.y, r.w, r.h, 2, 1, col.accent_bg);
+            cv.round_outline(r.x, r.y, r.w, r.h, 3, 1, col.accent_bg);
         }
 
         // header
-        let hh = self.header_h();
-        cv.round_rect_v(0, 0, cw, hh, 0, mix(col.bar_bg, col.accent_bg, 0.10), mix(col.bar_bg, 0x000000, 0.12));
-        cv.fill(0, hh - 1, cw, 1, mix(col.bar_bg, col.accent_bg, 0.45));
-        cv.round_rect_v(10, 6, 3, fh, 1, mix(col.accent_bg, 0xffffff, 0.25), col.accent_bg);
         let n = items.len();
-        let what = if classic { "exposé" } else { "zoom" };
-        let mut title = format!("{what} {:.0}% · {n} windows", view.scale * 100.0);
+        let what = if classic { "Workspaces" } else { "Desk" };
+        let mut title = format!("{what}  {:.0}%  ·  {n} window{}", view.scale * 100.0, if n == 1 { "" } else { "s" });
         if !sel.is_empty() {
-            title += &format!(" · {} selected", sel.len());
+            title += &format!("  ·  {} selected", sel.len());
         }
-        title += if classic {
-            " · drag a window to another workspace · click to go there · middle-click closes · scroll zooms · Esc"
+        let help = if classic {
+            "drag to another workspace  ·  click to go there  ·  middle-click closes  ·  scroll zooms  ·  Esc"
         } else {
-            " · drag to move (edges resize) · Shift: select · middle-click closes · drop on a district label to send · double-click: new district · Mod+z undo · Esc"
+            "drag to move, edges resize  ·  Shift selects  ·  middle-click closes  ·  drop on a label to send  ·  double-click: new district  ·  Mod+z undo  ·  Esc"
         };
-        let t = self.font.truncate(&title, cw - 32);
-        cv.text_at(&mut self.font, 20, 6, &t, col.bar_fg);
+        let bh = fh + 14;
+        let most = (cw - 32).max(1);
+        let title = self.bold.truncate(&title, most - 32);
+        let tw = self.bold.text_width(&title);
+        let help = self.font.truncate(help, (most - tw - 32 - 24).max(0));
+        let hw = self.font.text_width(&help);
+        // (no help at all rather than a stub of it)
+        let hw = if hw < 80 { 0 } else { hw + 24 };
+        let r = Rect::new((cw - tw - hw - 36) / 2, 10, tw + hw + 36, bh);
+        let pane = self.pane(col.bar_bg, bh / 2);
+        self.glass.pane(&mut cv, origin, r, pane);
+        cv.text_at(&mut self.bold, r.x + 18, r.y + 7, &title, col.bar_fg);
+        if hw > 0 {
+            cv.text_at(&mut self.font, r.x + 18 + tw + 24, r.y + 7, &help, soft);
+        }
 
         let Some(z) = self.zoom.as_mut() else { return };
         z.thumbs = thumbs;
+        z.back = back;
         z.hits = hits;
         cv.put(&self.conn, z.win, self.gc, self.depth);
     }

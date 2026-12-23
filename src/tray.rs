@@ -54,7 +54,7 @@ impl Core {
 
     pub fn tray_icon_size(&self) -> i32 {
         match self.cfg.bar.tray_icon_size {
-            0 => (self.bar_height() - 4).max(8).min(self.bar_height()),
+            0 => (self.bar_island().1 - 8).max(8).min(self.bar_height()),
             n => (n as i32).min(self.bar_height()),
         }
     }
@@ -226,7 +226,8 @@ impl Core {
     /// Places the shown icons from `x` in the tray bar; unmaps the others.
     pub fn tray_place(&mut self, x: i32) {
         let size = self.tray_icon_size();
-        let y = (self.bar_height() - size) / 2;
+        let (top, h) = self.bar_island();
+        let y = top + (h - size) / 2;
         let Some(t) = self.tray.as_mut() else { return };
         let mut x = x;
         for i in &mut t.icons {
